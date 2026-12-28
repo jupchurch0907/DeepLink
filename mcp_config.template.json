@@ -2,7 +2,15 @@
   "mcpServers": {
     "desktop": {
       "command": "{{DEEPLINK_EXE_PATH}}",
-      "args": ["--mcp"]
+      "args": ["--mcp"],
+      "tools": {
+        "desktop_see_screen": { "eager": true },
+        "desktop_read_ui": { "eager": true },
+        "desktop_click": { "eager": true },
+        "desktop_type": { "eager": true },
+        "desktop_run_actions": { "eager": true },
+        "desktop_end_session": { "eager": true }
+      }
     }
   }
 }

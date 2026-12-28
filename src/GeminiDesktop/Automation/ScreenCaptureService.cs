@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using GeminiDesktop.Models;
 
 namespace GeminiDesktop.Automation;
@@ -175,9 +177,17 @@ public sealed class ScreenCaptureService
         return (Convert.ToBase64String(jpegBytes), savedPath, canvasW, canvasH, allWindows);
     }
 
+    private static readonly HashSet<string> AutoGridProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msedge", "chrome", "vivaldi", "firefox", "brave", "opera", "arc", "chromium",
+        "sra-con", "mstsc", "vncviewer", "tvnviewer", "anydesk", "teamviewer",
+        "vmware", "virtualboxvm", "vmconnect", "wfica32", "cdviewer", "rdpclip"
+    };
+
     /// <summary>
     /// Parallelizes GDI screen grab + downscale alongside cached Windows UI Automation tree collection
-    /// so both complete concurrently in ~70–150ms.
+    /// so both complete concurrently in ~70-150ms. Automatically overlays a clean 100px coordinate
+    /// ruler grid on browsers, remote viewers, or sparse-UIA screens unless explicitly disabled.
     /// </summary>
     public ScreenCaptureResult CaptureMonitor(
         MonitorInfoDto monitor,
@@ -185,7 +195,7 @@ public sealed class ScreenCaptureService
         bool includeUiTree = true,
         bool fullResolution = false,
         bool turboMode = false,
-        bool showGrid = false,
+        bool? showGrid = null,
         int? regionX = null,
         int? regionY = null,
         int? regionW = null,
@@ -250,7 +260,12 @@ public sealed class ScreenCaptureService
 
         var elements = uiaTask.GetAwaiter().GetResult();
 
-        if (showGrid)
+        bool effectiveGrid = showGrid ?? (
+            (fgWin != null && AutoGridProcesses.Contains(fgWin.ProcessName)) ||
+            elements.Count < 8
+        );
+
+        if (effectiveGrid)
         {
             DrawCoordinateGrid(finalBmp);
         }
@@ -274,6 +289,7 @@ public sealed class ScreenCaptureService
             ScaleY = scaleY,
             CropOffsetMonitorX = cropMonX,
             CropOffsetMonitorY = cropMonY,
+            GridOverlayDrawn = effectiveGrid,
             SavedPath = savedPath,
             ImageBase64 = Convert.ToBase64String(jpegBytes),
             ImageMimeType = "image/jpeg",
@@ -309,7 +325,7 @@ public sealed class ScreenCaptureService
         using var labelText = new SolidBrush(Color.FromArgb(255, 125, 211, 252));
         using var font = new Font("Consolas", 9.5f, FontStyle.Bold, GraphicsUnit.Pixel);
 
-        // Vertical grid lines + top X ruler labels
+        // Vertical grid lines + top and bottom X ruler labels
         for (int x = step; x < bmp.Width; x += step)
         {
             bool major = (x % 200) == 0;
@@ -322,9 +338,16 @@ public sealed class ScreenCaptureService
             int lx = Math.Clamp(x - lw / 2, 1, bmp.Width - lw - 1);
             g.FillRectangle(labelBg, lx, 1, lw, lh);
             g.DrawString(lbl, font, labelText, lx + 1, 1);
+
+            if (major && bmp.Height > 300)
+            {
+                int by = bmp.Height - lh - 1;
+                g.FillRectangle(labelBg, lx, by, lw, lh);
+                g.DrawString(lbl, font, labelText, lx + 1, by);
+            }
         }
 
-        // Horizontal grid lines + left Y ruler labels
+        // Horizontal grid lines + left and right Y ruler labels
         for (int y = step; y < bmp.Height; y += step)
         {
             bool major = (y % 200) == 0;
@@ -337,6 +360,13 @@ public sealed class ScreenCaptureService
             int ly = Math.Clamp(y - lh / 2, 1, bmp.Height - lh - 1);
             g.FillRectangle(labelBg, 1, ly, lw, lh);
             g.DrawString(lbl, font, labelText, 2, ly);
+
+            if (major && bmp.Width > 400)
+            {
+                int rx = bmp.Width - lw - 1;
+                g.FillRectangle(labelBg, rx, ly, lw, lh);
+                g.DrawString(lbl, font, labelText, rx + 1, ly);
+            }
         }
 
         // Subtle intersection dots at major 200px crossings
@@ -383,6 +413,107 @@ public sealed class ScreenCaptureService
             g.DrawRectangle(badgeBorder, badgeRect);
             g.DrawString(label, font, textBrush, bx + 2, by);
         }
+    }
+
+    /// <summary>
+    /// Waits briefly after an action until the monitor stops visually changing (for example,
+    /// page renders, window animations, or web loading spinners) so screenshots rarely capture
+    /// half-loaded states, while still returning fast (~220 to 300ms) for snappy local apps.
+    /// </summary>
+    public async Task<int> WaitForVisualStabilityAsync(
+        MonitorInfoDto monitor,
+        int minWaitMs,
+        int maxWaitMs,
+        CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        int initialDelay = Math.Clamp(minWaitMs, 30, 1500);
+        await Task.Delay(initialDelay, ct);
+
+        int capMs = Math.Clamp(maxWaitMs, initialDelay + 120, 6000);
+        byte[]? prev = SampleThumbnailRgb(monitor);
+        if (prev == null) return (int)sw.ElapsedMilliseconds;
+
+        int stableStreak = 0;
+        while (sw.ElapsedMilliseconds < capMs)
+        {
+            await Task.Delay(110, ct);
+            byte[]? curr = SampleThumbnailRgb(monitor);
+            if (curr == null || curr.Length != prev.Length)
+                break;
+
+            int changedPixels = CountChangedSamplePixels(prev, curr, channelThreshold: 18);
+            prev = curr;
+
+            // Ignore tiny 1-6 pixel noise (blinking text carets or clock seconds),
+            // wait while spinners, layouts, or repaints are still actively updating.
+            if (changedPixels < 7)
+            {
+                stableStreak++;
+                if (stableStreak >= 2)
+                    break;
+            }
+            else
+            {
+                stableStreak = 0;
+            }
+        }
+
+        return (int)sw.ElapsedMilliseconds;
+    }
+
+    private static byte[]? SampleThumbnailRgb(MonitorInfoDto monitor)
+    {
+        const int sampleW = 96;
+        const int sampleH = 54;
+        try
+        {
+            using var raw = new Bitmap(monitor.Width, monitor.Height, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(raw))
+            {
+                g.CopyFromScreen(monitor.X, monitor.Y, 0, 0, new Size(monitor.Width, monitor.Height), CopyPixelOperation.SourceCopy);
+            }
+
+            using var thumb = new Bitmap(sampleW, sampleH, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(thumb))
+            {
+                g.InterpolationMode = InterpolationMode.Low;
+                g.CompositingQuality = CompositingQuality.HighSpeed;
+                g.DrawImage(raw, 0, 0, sampleW, sampleH);
+            }
+
+            var data = thumb.LockBits(new Rectangle(0, 0, sampleW, sampleH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int bytes = Math.Abs(data.Stride) * sampleH;
+                byte[] buf = new byte[bytes];
+                Marshal.Copy(data.Scan0, buf, 0, bytes);
+                return buf;
+            }
+            finally
+            {
+                thumb.UnlockBits(data);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int CountChangedSamplePixels(byte[] a, byte[] b, int channelThreshold)
+    {
+        int changed = 0;
+        for (int i = 0; i + 2 < a.Length; i += 3)
+        {
+            if (Math.Abs(a[i] - b[i]) > channelThreshold ||
+                Math.Abs(a[i + 1] - b[i + 1]) > channelThreshold ||
+                Math.Abs(a[i + 2] - b[i + 2]) > channelThreshold)
+            {
+                changed++;
+            }
+        }
+        return changed;
     }
 
     private static byte[] EncodeJpeg(Bitmap bmp, long quality)

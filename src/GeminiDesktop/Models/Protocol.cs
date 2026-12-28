@@ -182,6 +182,7 @@ public sealed class ScreenCaptureResult
     public double ScaleY { get; set; } = 1.0;
     public int CropOffsetMonitorX { get; set; } // physical monitor-relative crop offset
     public int CropOffsetMonitorY { get; set; }
+    public bool GridOverlayDrawn { get; set; }
     public string SavedPath { get; set; } = string.Empty;
     public string ImageBase64 { get; set; } = string.Empty;
     public string ImageMimeType { get; set; } = "image/jpeg";

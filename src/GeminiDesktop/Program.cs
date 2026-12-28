@@ -1,6 +1,7 @@
 using GeminiDesktop.Host;
 using GeminiDesktop.Mcp;
 using GeminiDesktop.Models;
+using GeminiDesktop.Native;
 using Wpf = System.Windows;
 
 namespace GeminiDesktop;
@@ -21,7 +22,7 @@ internal static class Program
         using var mutex = new Mutex(initiallyOwned: true, name: @"Local\GeminiDesktopHost.SingleInstance.v1", out bool createdNew);
         if (!createdNew)
         {
-            // Another GUI host instance is already running — ask it to open its Control Panel unless --tray
+            // Another GUI host instance is already running: ask it to open its Control Panel unless --tray
             if (!startInTray)
             {
                 _ = NamedPipeServer.SendOnceAsync(new IpcRequest { Command = "show_panel" }, 1500)
@@ -30,12 +31,22 @@ internal static class Program
             return 0;
         }
 
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => NativeCursorManager.RestoreSystemCursors();
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => NativeCursorManager.RestoreSystemCursors();
+
         var app = new Wpf.Application
         {
             ShutdownMode = Wpf.ShutdownMode.OnExplicitShutdown
         };
 
-        using var host = new TrayHostApp(startMinimizedToTray: startInTray);
-        return app.Run();
+        try
+        {
+            using var host = new TrayHostApp(startMinimizedToTray: startInTray);
+            return app.Run();
+        }
+        finally
+        {
+            NativeCursorManager.RestoreSystemCursors();
+        }
     }
 }

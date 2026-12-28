@@ -29,6 +29,7 @@ jobs:
             "LICENSE",
             "install.ps1",
             "uninstall.ps1",
+            "agents/deeplink-operator.md",
             "assets/logo.svg",
             "rules/AGENTS.md",
             "skills/windows-computer-use/SKILL.md"

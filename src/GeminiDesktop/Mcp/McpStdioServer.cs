@@ -136,7 +136,7 @@ public static class McpStdioServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "deeplink",
-                ["version"] = "1.4.0"
+                ["version"] = "1.5.0"
             },
             ["instructions"] =
                 "DeepLink controls the user's Windows desktop inside a glowing monitor frame with a custom DeepLink cursor and global ESC kill-switch. " +
@@ -362,10 +362,12 @@ public static class McpStdioServer
                 {
                     ["all_monitors"] = Prop("boolean", "Set true to capture ALL connected monitors at once into a single labeled overview grid (ideal when the user says 'look at my screen' without naming a monitor)."),
                     ["monitor_index"] = Prop("integer", "Optional 1-based monitor index to switch the glowing DeepLink frame onto and capture in one step."),
-                    ["grid"] = Prop("boolean", "Overlay a translucent 100px precision coordinate grid & edge rulers on the captured image (invisible on the user's real monitor). Highly recommended when clicking inside remote desktop viewers (BeyondTrust, RDP, VNC) or fullscreen custom apps without UIA elements."),
+                    ["grid"] = Prop("boolean", "Overlay a translucent 100px precision coordinate ruler grid on the captured image (invisible on the user's monitor). Auto-enabled for browsers, remote desktop viewers, and sparse-UIA screens; pass true/false to force."),
                     ["annotate"] = Prop("boolean", "Draw numbered [1]..[N] Set-of-Mark boxes over interactive UI elements (default true; consider false alongside grid=true inside remote desktop canvases)."),
                     ["include_ui_tree"] = Prop("boolean", "Include numbered UI Automation elements in the text output (default true)."),
                     ["full_resolution"] = Prop("boolean", "Capture native resolution instead of downscaled fast image (default false; use true for tiny text/logs or remote sessions)."),
+                    ["wait_stable"] = Prop("boolean", "Wait briefly until screen repaints/loading spinners settle before capturing (default false on standalone see_screen; auto-enabled on see_after)."),
+                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability when wait_stable is true (default 1200-2000ms)."),
                     ["region"] = new JsonObject
                     {
                         ["type"] = "object",
@@ -413,7 +415,9 @@ public static class McpStdioServer
                     },
                     ["label"] = Prop("string", "Short visual action label shown on the HUD and custom cursor."),
                     ["see_after"] = Prop("boolean", "Return an updated screenshot + UI tree immediately after clicking (saves a full model turn!)."),
-                    ["settle_ms"] = Prop("integer", "Optional settle delay in ms before see_after capture (default ~130ms, ~75ms in Turbo).")
+                    ["wait_stable"] = Prop("boolean", "Wait dynamically until the UI stops loading/animating before snapping see_after (default true unless settle_ms is set)."),
+                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability (default 1200ms in Turbo, 1800ms in Balanced)."),
+                    ["settle_ms"] = Prop("integer", "Optional fixed settle delay in ms before see_after capture.")
                 })),
 
             Tool("desktop_move_or_drag",
@@ -466,16 +470,27 @@ public static class McpStdioServer
                 }, "keys")),
 
             Tool("desktop_run_actions",
-                "FASTEST WAY TO WORK: Execute a full multi-step sequence in ONE tool call (launch_app, wait_for, windows, click, type, press_keys, scroll, move, drag, wait) and return a fresh screenshot at the end.",
+                "FASTEST WAY TO WORK: Execute a full multi-step sequence in ONE tool call and return a settled screenshot at the end. No need to read individual sub-tool schemas; use the step formats below directly.",
                 Schema(new JsonObject
                 {
                     ["steps"] = new JsonObject
                     {
                         ["type"] = "array",
-                        ["description"] = "Ordered list of step objects. Each has 'action' ('click'|'type'|'press_keys'|'scroll'|'move'|'drag'|'launch_app'|'windows'|'wait_for'|'wait') plus that action's fields.",
+                        ["description"] = "Ordered step objects, each with 'action' + fields: " +
+                            "'launch_app' {target, arguments?, move_to_framed_monitor?} | " +
+                            "'windows' {window_action:'list'|'focus'|'maximize'|'minimize'|'move_to_framed_monitor', title?, process_name?, maximize?} | " +
+                            "'wait_for' {window_title?, process_name?, element_name?, timeout_ms?} | " +
+                            "'click' {element_id? OR x,y, button?, clicks?, modifiers?, label?} | " +
+                            "'type' {text, element_id? OR x,y?, clear_first?, press_enter?, use_clipboard?} | " +
+                            "'press_keys' {keys (e.g. 'Ctrl+L','Enter','Alt+F4')} | " +
+                            "'scroll' {delta_y?, delta_x?, element_id? OR x,y?} | " +
+                            "'move'/'drag' {element_id? OR x,y, drag?, to_element_id? OR to_x,to_y} | " +
+                            "'wait' {ms}.",
                         ["items"] = new JsonObject { ["type"] = "object" }
                     },
-                    ["screenshot_after"] = Prop("boolean", "Capture and return a fresh screenshot + UI tree after all steps finish (default true).")
+                    ["screenshot_after"] = Prop("boolean", "Capture and return a fresh screenshot + UI tree after all steps finish (default true)."),
+                    ["wait_stable"] = Prop("boolean", "Wait dynamically until UI settles before taking screenshot_after (default true)."),
+                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability before screenshot_after.")
                 }, "steps")),
 
             Tool("desktop_windows",
@@ -509,12 +524,12 @@ public static class McpStdioServer
                 })),
 
             Tool("desktop_highlight",
-                "Draw a glowing callout box with a text label on the framed monitor without clicking.",
+                "Draw a glowing callout box with a text label centered on a UI element or (x, y) coordinate on the framed monitor without clicking.",
                 Schema(new JsonObject
                 {
                     ["element_id"] = Prop("integer", "Element ID to highlight."),
-                    ["x"] = Prop("integer", "Screenshot X if not using element_id."),
-                    ["y"] = Prop("integer", "Screenshot Y if not using element_id."),
+                    ["x"] = Prop("integer", "Center screenshot X if not using element_id."),
+                    ["y"] = Prop("integer", "Center screenshot Y if not using element_id."),
                     ["width"] = Prop("integer", "Box width in screenshot pixels (default 120)."),
                     ["height"] = Prop("integer", "Box height in screenshot pixels (default 50)."),
                     ["label"] = Prop("string", "Text label displayed above the highlight box."),

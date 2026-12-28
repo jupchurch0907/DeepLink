@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "windows-computer-use",
   "displayName": "DeepLink",
-  "version": "1.4.0",
-  "description": "Visual Windows computer-use for Antigravity: inspect all monitors at once, troubleshoot local or remote desktops with coordinate grids, human-in-the-loop pauses, Read-Only Observer Mode, and an instant ESC kill-switch.",
+  "version": "1.5.0",
+  "description": "Visual Windows computer-use for Antigravity: see all monitors at once, drive native Windows apps and browser tabs with a fast bundled flash executor, glowing monitor frame, native custom cursor, Read-Only Observer Mode, and an instant ESC kill-switch.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "jupchurch0907",
@@ -17,14 +17,14 @@
     "computer-use",
     "desktop",
     "automation",
+    "gui",
     "mcp",
     "multi-monitor",
-    "troubleshooting",
-    "remote-desktop"
+    "visual-agent"
   ],
   "suggestedPrompts": [
-    "Take a look at all my screens and tell me what I have open",
-    "Inspect the remote desktop session on my screen, diagnose the issue read-only, and ask me before making any changes",
-    "Look at my screen and highlight the setting I need to change"
+    "Take a look at all my monitors and tell me what I have open",
+    "Open Notepad on Monitor 1, type a quick project checklist, and save it to my Desktop",
+    "Look at the app on my screen and highlight the button I need to click without clicking it"
   ]
 }

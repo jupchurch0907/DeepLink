@@ -42,15 +42,13 @@ function Copy-PluginFiles([string]$SourceRoot, [string]$DestRoot) {
         }
     }
 
-    $dirs = @("assets", "rules", "skills")
+    $dirs = @("agents", "assets", "rules", "skills")
     foreach ($dir in $dirs) {
         $srcDir = Join-Path $SourceRoot $dir
         $dstDir = Join-Path $DestRoot $dir
         if (Test-Path $srcDir) {
-            if (Test-Path $dstDir) {
-                Remove-Item -Path $dstDir -Recurse -Force
-            }
-            Copy-Item -Path $srcDir -Destination $dstDir -Recurse -Force
+            New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+            Copy-Item -Path (Join-Path $srcDir "*") -Destination $dstDir -Recurse -Force
         }
     }
 }
@@ -62,7 +60,15 @@ function Write-McpConfig([string]$PluginRoot, [string]$ExePath) {
   "mcpServers": {
     "desktop": {
       "command": "$escapedExe",
-      "args": ["--mcp"]
+      "args": ["--mcp"],
+      "tools": {
+        "desktop_see_screen": { "eager": true },
+        "desktop_read_ui": { "eager": true },
+        "desktop_click": { "eager": true },
+        "desktop_type": { "eager": true },
+        "desktop_run_actions": { "eager": true },
+        "desktop_end_session": { "eager": true }
+      }
     }
   }
 }

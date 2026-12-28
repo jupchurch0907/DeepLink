@@ -24,6 +24,7 @@ public partial class FrameOverlayWindow : Window
     private bool _showCustomCursor = true;
     private bool _isActiveSession;
 
+    public bool IsPrimaryCursorOwner { get; set; } = true;
     public bool IsExcludedFromCapture { get; private set; }
 
     public bool ShowCustomCursor
@@ -32,12 +33,31 @@ public partial class FrameOverlayWindow : Window
         set
         {
             _showCustomCursor = value;
+            if (IsPrimaryCursorOwner)
+            {
+                if (!_showCustomCursor)
+                    NativeCursorManager.RestoreSystemCursors();
+                else if (_isActiveSession)
+                    NativeCursorManager.ApplyDeepLinkCursor();
+            }
+
             Dispatcher.BeginInvoke(() =>
             {
                 if (!_showCustomCursor)
                     GeminiCursorContainer.Visibility = Visibility.Collapsed;
+                else
+                    SyncCursorPointerVisibility();
             });
         }
+    }
+
+    private void SyncCursorPointerVisibility()
+    {
+        // Hide the duplicate WPF vector arrow whenever the native OS DeepLink cursor is active,
+        // keeping the WPF halo aura, comet trail, click ripples, and attached action tag pill visible.
+        CursorPointerGroup.Visibility = NativeCursorManager.IsApplied
+            ? Visibility.Collapsed
+            : Visibility.Visible;
     }
 
     public FrameOverlayWindow()
@@ -141,7 +161,10 @@ public partial class FrameOverlayWindow : Window
         Canvas.SetTop(CursorTagPill, pillTop);
 
         if (GeminiCursorContainer.Visibility != Visibility.Visible)
+        {
+            SyncCursorPointerVisibility();
             GeminiCursorContainer.Visibility = Visibility.Visible;
+        }
 
         // Spawn soft comet trail particles when moving briskly
         if (!double.IsNaN(_lastTrailX))
@@ -213,11 +236,20 @@ public partial class FrameOverlayWindow : Window
 
             if (readOnlyObserver)
             {
+                if (IsPrimaryCursorOwner) NativeCursorManager.RestoreSystemCursors();
                 _cursorTrackTimer.Stop();
                 GeminiCursorContainer.Visibility = Visibility.Collapsed;
             }
             else
             {
+                if (IsPrimaryCursorOwner)
+                {
+                    if (_showCustomCursor)
+                        NativeCursorManager.ApplyDeepLinkCursor();
+                    else
+                        NativeCursorManager.RestoreSystemCursors();
+                }
+                SyncCursorPointerVisibility();
                 _cursorTrackTimer.Start();
                 OnCursorTrackTick(null, EventArgs.Empty);
             }
@@ -231,6 +263,7 @@ public partial class FrameOverlayWindow : Window
             _flashCts?.Cancel();
             _activeMonitor = monitor;
             _isActiveSession = false; // No custom cursor during multi-monitor scan
+            if (IsPrimaryCursorOwner) NativeCursorManager.RestoreSystemCursors();
             _cursorTrackTimer.Stop();
             GeminiCursorContainer.Visibility = Visibility.Collapsed;
             EffectsCanvas.Children.Clear();
@@ -297,6 +330,7 @@ public partial class FrameOverlayWindow : Window
             _flashCts?.Cancel();
             _activeMonitor = monitor;
             _isActiveSession = false;
+            if (IsPrimaryCursorOwner) NativeCursorManager.RestoreSystemCursors();
             _cursorTrackTimer.Stop();
             GeminiCursorContainer.Visibility = Visibility.Collapsed;
             EffectsCanvas.Children.Clear();
@@ -336,6 +370,7 @@ public partial class FrameOverlayWindow : Window
         {
             _flashCts?.Cancel();
             _isActiveSession = false;
+            if (IsPrimaryCursorOwner) NativeCursorManager.RestoreSystemCursors();
             _cursorTrackTimer.Stop();
             GeminiCursorContainer.Visibility = Visibility.Collapsed;
             _pulseStoryboard?.Stop(this);
@@ -353,6 +388,7 @@ public partial class FrameOverlayWindow : Window
             var ct = _flashCts.Token;
 
             _isActiveSession = false;
+            if (IsPrimaryCursorOwner) NativeCursorManager.RestoreSystemCursors();
             _cursorTrackTimer.Stop();
             GeminiCursorContainer.Visibility = Visibility.Collapsed;
             _pulseStoryboard?.Stop(this);

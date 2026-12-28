@@ -41,7 +41,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item plugin.json, README.md, LICENSE, install.ps1, uninstall.ps1 -Destination release-pkg/ -Force
-          Copy-Item assets, rules, skills -Destination release-pkg/ -Recurse -Force
+          Copy-Item agents, assets, rules, skills -Destination release-pkg/ -Recurse -Force
 
       - name: Create zip archive and SHA-256 checksum
         shell: pwsh

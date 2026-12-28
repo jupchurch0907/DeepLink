@@ -68,7 +68,7 @@ public sealed class MultiMonitorOverlayManager : IDisposable
 
                 if (!_secondaryOverlays.TryGetValue(mon.Index, out var ov))
                 {
-                    ov = new FrameOverlayWindow { ShowCustomCursor = false };
+                    ov = new FrameOverlayWindow { ShowCustomCursor = false, IsPrimaryCursorOwner = false };
                     _secondaryOverlays[mon.Index] = ov;
                 }
                 ov.ActivateScanningOnMonitor(mon, monitors.Count, readOnlyObserver);

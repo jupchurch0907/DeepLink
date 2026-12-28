@@ -192,6 +192,7 @@ public sealed class SessionController : IDisposable
             mon = GetCurrentMonitor();
         }
 
+        NativeCursorManager.RestoreSystemCursors();
         _input.ReleaseAllStuckInputs();
         _overlay.FlashEscAborted();
         Log("ABORT", $"EMERGENCY STOP triggered by {source}! All actions halted.");
@@ -319,9 +320,21 @@ public sealed class SessionController : IDisposable
         bool seeAfter = GetBool(args, "see_after") ?? false;
         if (!seeAfter) return res;
 
-        int settleMs = GetInt(args, "settle_ms") ?? (TurboMode ? 75 : 130);
-        if (settleMs > 0)
-            await Task.Delay(Math.Clamp(settleMs, 20, 2000), ct);
+        int? explicitSettle = GetInt(args, "settle_ms");
+        bool waitStable = GetBool(args, "wait_stable") ?? !explicitSettle.HasValue;
+
+        if (waitStable)
+        {
+            int minWait = explicitSettle.HasValue ? Math.Clamp(explicitSettle.Value, 30, 1500) : (TurboMode ? 65 : 110);
+            int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? (TurboMode ? 1200 : 1800), 250, 6000);
+            await _capture.WaitForVisualStabilityAsync(GetCurrentMonitor(), minWait, maxWait, ct);
+        }
+        else
+        {
+            int settleMs = explicitSettle ?? (TurboMode ? 75 : 130);
+            if (settleMs > 0)
+                await Task.Delay(Math.Clamp(settleMs, 20, 4000), ct);
+        }
 
         var screen = await HandleSeeScreenAsync(args, ct);
         if (screen.Ok)
@@ -417,6 +430,7 @@ public sealed class SessionController : IDisposable
             mon = GetCurrentMonitor();
         }
 
+        NativeCursorManager.RestoreSystemCursors();
         _input.ReleaseAllStuckInputs();
         _overlay.ShowPausedForUser(mon, reason);
         Log("PAUSE", $"Handed control to user on Monitor {mon.Index}: {reason}");
@@ -445,6 +459,7 @@ public sealed class SessionController : IDisposable
             mon = GetCurrentMonitor();
         }
 
+        NativeCursorManager.RestoreSystemCursors();
         _input.ReleaseAllStuckInputs();
         _overlay.DeactivateAll();
         Log("SESSION", "Ended cleanly; frame & cursor hidden.");
@@ -713,7 +728,7 @@ public sealed class SessionController : IDisposable
         bool annotate = GetBool(args, "annotate") ?? true;
         bool includeUiTree = GetBool(args, "include_ui_tree") ?? true;
         bool fullRes = GetBool(args, "full_resolution") ?? false;
-        bool showGrid = GetBool(args, "grid") ?? false;
+        bool? showGrid = GetBool(args, "grid");
 
         int? rx = null, ry = null, rw = null, rh = null;
         if (args.HasValue && args.Value.ValueKind == JsonValueKind.Object &&
@@ -727,6 +742,12 @@ public sealed class SessionController : IDisposable
 
         var mon = GetCurrentMonitor();
         ct.ThrowIfCancellationRequested();
+
+        if (GetBool(args, "wait_stable") == true)
+        {
+            int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? (TurboMode ? 1400 : 2000), 250, 6000);
+            await _capture.WaitForVisualStabilityAsync(mon, TurboMode ? 60 : 100, maxWait, ct);
+        }
 
         bool tempHide = !_overlay.IsAllExcludedFromCapture;
         if (tempHide)
@@ -760,7 +781,7 @@ public sealed class SessionController : IDisposable
         sw.Stop();
 
         _lastCapture = cap;
-        Log("SEE", $"Captured Monitor {mon.Index} ({cap.ImageWidth}×{cap.ImageHeight}{(showGrid ? ", grid" : "")}, {cap.Elements.Count} UI elements) in {sw.ElapsedMilliseconds}ms");
+        Log("SEE", $"Captured Monitor {mon.Index} ({cap.ImageWidth}×{cap.ImageHeight}{(cap.GridOverlayDrawn ? ", grid" : "")}, {cap.Elements.Count} UI elements) in {sw.ElapsedMilliseconds}ms");
 
         return new IpcResponse
         {
@@ -777,7 +798,8 @@ public sealed class SessionController : IDisposable
         sb.AppendLine($"Monitor: {cap.Monitor.Label} (captured in {elapsedMs}ms)");
         if (includeImageInfo)
         {
-            sb.AppendLine($"Screenshot image size: {cap.ImageWidth}x{cap.ImageHeight} (pass x in 0..{cap.ImageWidth}, y in 0..{cap.ImageHeight}, or pass element_id below)");
+            string gridNote = cap.GridOverlayDrawn ? " | 100px coordinate ruler grid: ON" : "";
+            sb.AppendLine($"Screenshot image size: {cap.ImageWidth}x{cap.ImageHeight} (pass x in 0..{cap.ImageWidth}, y in 0..{cap.ImageHeight}, or pass element_id below){gridNote}");
             sb.AppendLine($"Saved screenshot path: {cap.SavedPath}");
         }
         else
@@ -998,7 +1020,16 @@ public sealed class SessionController : IDisposable
 
         if (screenshotAfter)
         {
-            await Task.Delay(TurboMode ? 70 : 120, ct);
+            bool waitStable = GetBool(args, "wait_stable") ?? true;
+            if (waitStable)
+            {
+                int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? (TurboMode ? 1200 : 1800), 250, 6000);
+                await _capture.WaitForVisualStabilityAsync(GetCurrentMonitor(), TurboMode ? 65 : 110, maxWait, ct);
+            }
+            else
+            {
+                await Task.Delay(TurboMode ? 70 : 120, ct);
+            }
             var screen = await HandleSeeScreenAsync(args, ct);
             screen.Text = $"Completed {executed} batched actions:\n{summary}\n---\n{screen.Text}";
             return screen;
@@ -1054,7 +1085,13 @@ public sealed class SessionController : IDisposable
     private Task<IpcResponse> HandleWindowsAsync(JsonElement? args, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        string action = (GetString(args, "action") ?? "list").ToLowerInvariant();
+        string rawAction = GetString(args, "window_action")
+            ?? GetString(args, "operation")
+            ?? GetString(args, "action_type")
+            ?? GetString(args, "action")
+            ?? "list";
+        string action = rawAction.ToLowerInvariant();
+        if (action is "windows" or "window") action = "list";
         string? title = GetString(args, "title");
         string? proc = GetString(args, "process_name");
         long? handle = GetLong(args, "handle");
@@ -1169,10 +1206,13 @@ public sealed class SessionController : IDisposable
         int h = GetInt(args, "height") ?? 50;
         double scaleX = _lastCapture?.ScaleX ?? 1.0;
         double scaleY = _lastCapture?.ScaleY ?? 1.0;
+        int physW = Math.Max(16, (int)Math.Round(w * scaleX));
+        int physH = Math.Max(16, (int)Math.Round(h * scaleY));
 
-        _overlay.ShowHighlightBox(sx, sy, (int)(w * scaleX), (int)(h * scaleY), label, durationMs);
+        // Center the highlight box cleanly on the target (x, y) point
+        _overlay.ShowHighlightBox(sx - physW / 2, sy - physH / 2, physW, physH, label, durationMs);
         Log("POINT", $"Highlighted ({sx},{sy}): {label}");
-        return Task.FromResult(OkResponse($"Displayed highlight '{label}' on framed monitor."));
+        return Task.FromResult(OkResponse($"Displayed highlight '{label}' centered at ({sx},{sy}) on framed monitor."));
     }
 
     private bool HasTargetPoint(JsonElement? args)
@@ -1303,6 +1343,7 @@ public sealed class SessionController : IDisposable
 
     public void Dispose()
     {
+        NativeCursorManager.RestoreSystemCursors();
         _overlay.Dispose();
         _escHook.Dispose();
         _sessionCts.Dispose();
