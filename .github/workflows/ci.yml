@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-validate:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Validate plugin manifests
+        shell: pwsh
+        run: |
+          $null = Get-Content -Raw plugin.json | ConvertFrom-Json
+          $null = Get-Content -Raw mcp_config.template.json | ConvertFrom-Json
+          $required = @(
+            "plugin.json",
+            "README.md",
+            "LICENSE",
+            "install.ps1",
+            "uninstall.ps1",
+            "assets/logo.svg",
+            "rules/AGENTS.md",
+            "skills/windows-computer-use/SKILL.md"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing required plugin file: $f" }
+          }
+          Write-Host "All required plugin files and JSON manifests are valid."
+
+      - name: Build Release
+        run: dotnet build src/GeminiDesktop/GeminiDesktop.csproj -c Release

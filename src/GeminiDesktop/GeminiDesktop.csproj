@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>GeminiDesktop</AssemblyName>
+    <RootNamespace>GeminiDesktop</RootNamespace>
+    <Version>1.4.0</Version>
+    <Authors>jupchurch0907</Authors>
+    <Description>DeepLink: Visual Windows Computer-Use Host and MCP Server for Google Antigravity</Description>
+    <RepositoryUrl>https://github.com/jupchurch0907/DeepLink</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+</Project>

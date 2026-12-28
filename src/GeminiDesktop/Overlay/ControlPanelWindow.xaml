@@ -1,0 +1,298 @@
+<Window x:Class="GeminiDesktop.Overlay.ControlPanelWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DeepLink - Windows Computer Use"
+        Width="640"
+        Height="560"
+        MinWidth="540"
+        MinHeight="460"
+        Background="#0B1020"
+        Foreground="#E2E8F0"
+        WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI">
+
+    <Window.Resources>
+        <Style x:Key="CardBorder" TargetType="Border">
+            <Setter Property="Background" Value="#131B2E" />
+            <Setter Property="BorderBrush" Value="#24314F" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="14" />
+        </Style>
+
+        <Style x:Key="ActionButton" TargetType="Button">
+            <Setter Property="Background" Value="#1E293B" />
+            <Setter Property="Foreground" Value="#F1F5F9" />
+            <Setter Property="BorderBrush" Value="#334155" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="12,7" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#27354D" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource ActionButton}">
+            <Setter Property="Background" Value="#7F1D1D" />
+            <Setter Property="BorderBrush" Value="#EF4444" />
+            <Setter Property="Foreground" Value="#FEE2E2" />
+        </Style>
+
+        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource ActionButton}">
+            <Setter Property="Background" Value="#1D4ED8" />
+            <Setter Property="BorderBrush" Value="#60A5FA" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Grid.Row="0" Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Orientation="Vertical">
+                <TextBlock Text="✦ DeepLink"
+                           FontSize="20"
+                           FontWeight="Bold"
+                           Foreground="#F8FAFC" />
+                <TextBlock Text="Windows Computer-Use Host · Built for Google Antigravity"
+                           FontSize="12"
+                           Foreground="#94A3B8"
+                           Margin="0,2,0,0" />
+            </StackPanel>
+
+            <Border x:Name="StatusBadge"
+                    Grid.Column="1"
+                    VerticalAlignment="Center"
+                    Padding="12,5"
+                    CornerRadius="14"
+                    Background="#1E293B"
+                    BorderBrush="#334155"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal">
+                    <Ellipse x:Name="StatusIndicatorDot"
+                             Width="8" Height="8"
+                             Fill="#64748B"
+                             Margin="0,0,7,0"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="StatusBadgeText"
+                               Text="Idle"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="#E2E8F0" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- Monitor Selection & Frame Controls -->
+        <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                        <TextBlock Text="TARGET MONITOR (FRAMED DESKTOP)"
+                                   FontSize="10.5"
+                                   FontWeight="Bold"
+                                   Foreground="#60A5FA"
+                                   Margin="0,0,0,6" />
+                        <ComboBox x:Name="MonitorCombo"
+                                  Height="32"
+                                  FontSize="12.5"
+                                  SelectionChanged="MonitorCombo_SelectionChanged" />
+                    </StackPanel>
+
+                    <Button Grid.Column="1"
+                            x:Name="RefreshMonitorsBtn"
+                            Content="Refresh"
+                            Style="{StaticResource ActionButton}"
+                            VerticalAlignment="Bottom"
+                            Margin="0,0,8,0"
+                            Click="RefreshMonitorsBtn_Click" />
+
+                    <Button Grid.Column="2"
+                            x:Name="TestFrameBtn"
+                            Content="Preview Frame"
+                            Style="{StaticResource PrimaryButton}"
+                            VerticalAlignment="Bottom"
+                            Click="TestFrameBtn_Click" />
+                </Grid>
+
+                <WrapPanel Grid.Row="1" Margin="0,12,0,0">
+                    <CheckBox x:Name="CustomCursorCheck"
+                              Content="Custom glowing DeepLink cursor"
+                              Foreground="#CBD5E1"
+                              IsChecked="True"
+                              Margin="0,0,16,6"
+                              Checked="SettingsCheck_Changed"
+                              Unchecked="SettingsCheck_Changed" />
+                    <CheckBox x:Name="TurboModeCheck"
+                              Content="Turbo Speed Mode (faster clicks, paste &amp; capture)"
+                              Foreground="#38BDF8"
+                              FontWeight="SemiBold"
+                              IsChecked="False"
+                              Margin="0,0,16,6"
+                              Checked="SettingsCheck_Changed"
+                              Unchecked="SettingsCheck_Changed" />
+                    <CheckBox x:Name="LockMonitorCheck"
+                              Content="Restrict clicks inside framed monitor"
+                              Foreground="#CBD5E1"
+                              IsChecked="True"
+                              Margin="0,0,16,6"
+                              Checked="SettingsCheck_Changed"
+                              Unchecked="SettingsCheck_Changed" />
+                    <CheckBox x:Name="SmoothGlideCheck"
+                              Content="Smooth cursor glide"
+                              Foreground="#CBD5E1"
+                              IsChecked="True"
+                              Margin="0,0,16,6"
+                              Checked="SettingsCheck_Changed"
+                              Unchecked="SettingsCheck_Changed" />
+                    <CheckBox x:Name="ReadOnlyObserverCheck"
+                              Content="Read-Only Observer Mode (view &amp; highlight only, block clicks/keys)"
+                              Foreground="#FBBF24"
+                              FontWeight="SemiBold"
+                              IsChecked="False"
+                              Margin="0,0,16,6"
+                              Checked="SettingsCheck_Changed"
+                              Unchecked="SettingsCheck_Changed" />
+                    <CheckBox x:Name="HardEscLockCheck"
+                              Content="Require clicking Resume after ESC"
+                              Foreground="#CBD5E1"
+                              IsChecked="False"
+                              Margin="0,0,0,6"
+                              Checked="SettingsCheck_Changed"
+                              Unchecked="SettingsCheck_Changed" />
+                </WrapPanel>
+            </Grid>
+        </Border>
+
+        <!-- Safety Controls -->
+        <Border Grid.Row="2" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock Text="EMERGENCY KILL-SWITCH"
+                               FontSize="10.5"
+                               FontWeight="Bold"
+                               Foreground="#F87171" />
+                    <TextBlock Text="Press physical ESC anywhere while DeepLink is active to halt immediately."
+                               FontSize="12"
+                               Foreground="#94A3B8"
+                               Margin="0,2,0,0" />
+                </StackPanel>
+
+                <Button Grid.Column="1"
+                        x:Name="ResumeBtn"
+                        Content="Resume / Clear ESC"
+                        Style="{StaticResource ActionButton}"
+                        Margin="10,0,8,0"
+                        Click="ResumeBtn_Click" />
+
+                <Button Grid.Column="2"
+                        x:Name="StopNowBtn"
+                        Content="Stop Now (ESC)"
+                        Style="{StaticResource DangerButton}"
+                        Click="StopNowBtn_Click" />
+            </Grid>
+        </Border>
+
+        <!-- Live Action Feed -->
+        <Border Grid.Row="3" Style="{StaticResource CardBorder}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,8">
+                    <TextBlock Text="LIVE ACTION FEED"
+                               FontSize="10.5"
+                               FontWeight="Bold"
+                               Foreground="#A855F7"
+                               VerticalAlignment="Center" />
+                    <Button Content="Clear"
+                            Style="{StaticResource ActionButton}"
+                            Padding="10,3"
+                            FontSize="11"
+                            HorizontalAlignment="Right"
+                            Click="ClearLogBtn_Click" />
+                </Grid>
+
+                <ListBox x:Name="ActionLogList"
+                         Grid.Row="1"
+                         Background="#090D1A"
+                         BorderBrush="#1E293B"
+                         BorderThickness="1"
+                         Foreground="#CBD5E1"
+                         FontFamily="Cascadia Mono, Consolas"
+                         FontSize="11.5"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Orientation="Horizontal" Margin="2,2">
+                                <TextBlock Text="{Binding TimeText}" Foreground="#64748B" Margin="0,0,8,0" />
+                                <TextBlock Text="{Binding Category}" Foreground="#38BDF8" FontWeight="SemiBold" Width="62" />
+                                <TextBlock Text="{Binding Summary}" Foreground="#E2E8F0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
+        </Border>
+
+        <!-- Footer hint -->
+        <TextBlock Grid.Row="4"
+                   Text="Closing this window keeps DeepLink running in your System Tray so Antigravity can connect anytime."
+                   FontSize="11"
+                   Foreground="#64748B"
+                   HorizontalAlignment="Center"
+                   Margin="0,10,0,0" />
+    </Grid>
+</Window>

@@ -1,0 +1,21 @@
+# Build outputs
+bin/
+obj/
+dist/
+release-pkg/
+*.zip
+*.sha256
+
+# Generated machine-local plugin config (created by install.ps1)
+mcp_config.json
+
+# Visual Studio / IDE / OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store

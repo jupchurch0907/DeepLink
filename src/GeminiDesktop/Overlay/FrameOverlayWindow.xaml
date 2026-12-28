@@ -1,0 +1,214 @@
+<Window x:Class="GeminiDesktop.Overlay.FrameOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        ResizeMode="NoResize"
+        IsHitTestVisible="False"
+        Focusable="False">
+    <Grid x:Name="RootGrid" IsHitTestVisible="False">
+        <!-- Outer Soft Ambient Glow -->
+        <Border x:Name="OuterGlowBorder"
+                BorderThickness="10"
+                CornerRadius="6"
+                Opacity="0.45">
+            <Border.BorderBrush>
+                <LinearGradientBrush x:Name="GlowBrush" StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop x:Name="GlowStop1" Color="#4285F4" Offset="0.0" />
+                    <GradientStop x:Name="GlowStop2" Color="#8B5CF6" Offset="0.5" />
+                    <GradientStop x:Name="GlowStop3" Color="#22D3EE" Offset="1.0" />
+                </LinearGradientBrush>
+            </Border.BorderBrush>
+            <Border.Effect>
+                <BlurEffect Radius="18" />
+            </Border.Effect>
+        </Border>
+
+        <!-- Crisp Inner Gemini Gradient Frame -->
+        <Border x:Name="InnerFrameBorder"
+                BorderThickness="4"
+                CornerRadius="3"
+                Margin="1">
+            <Border.BorderBrush>
+                <LinearGradientBrush x:Name="FrameBrush" StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop x:Name="FrameStop1" Color="#60A5FA" Offset="0.0" />
+                    <GradientStop x:Name="FrameStop2" Color="#A855F7" Offset="0.5" />
+                    <GradientStop x:Name="FrameStop3" Color="#38BDF8" Offset="1.0" />
+                </LinearGradientBrush>
+            </Border.BorderBrush>
+        </Border>
+
+        <!-- Dynamic Visual Effects Layer (Click Ripples, Target Boxes, Drag Paths, Comet Trail) -->
+        <Canvas x:Name="EffectsCanvas" IsHitTestVisible="False" ClipToBounds="True" />
+
+        <!-- Dedicated High-Priority Custom Gemini Cursor Layer (always above effects) -->
+        <Canvas x:Name="CursorCanvas" IsHitTestVisible="False" ClipToBounds="True">
+            <Canvas x:Name="GeminiCursorContainer" Visibility="Collapsed" IsHitTestVisible="False">
+                <!-- Soft Halo Aura centered on hotspot (0,0) -->
+                <Ellipse x:Name="CursorAura"
+                         Width="40" Height="40"
+                         Canvas.Left="-20" Canvas.Top="-20"
+                         Opacity="0.45">
+                    <Ellipse.Fill>
+                        <RadialGradientBrush>
+                            <GradientStop Color="#CC38BDF8" Offset="0.0" />
+                            <GradientStop Color="#668B5CF6" Offset="0.55" />
+                            <GradientStop Color="#0038BDF8" Offset="1.0" />
+                        </RadialGradientBrush>
+                    </Ellipse.Fill>
+                </Ellipse>
+
+                <!-- Glowing Vector Pointer Arrow (hotspot right at 0,0) -->
+                <Grid x:Name="CursorPointerGroup" Canvas.Left="0" Canvas.Top="0" RenderTransformOrigin="0,0">
+                    <Grid.RenderTransform>
+                        <ScaleTransform x:Name="CursorScale" ScaleX="1" ScaleY="1" />
+                    </Grid.RenderTransform>
+
+                    <!-- Main sleek arrow body -->
+                    <Path Data="M 0,0 L 0,24 L 6.5,18.2 L 11.4,28 L 14.8,26.3 L 10.1,16.6 L 18.2,16.2 Z"
+                          Fill="#0B1020"
+                          StrokeThickness="2"
+                          StrokeLineJoin="Round">
+                        <Path.Stroke>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#60A5FA" Offset="0.0" />
+                                <GradientStop Color="#A855F7" Offset="0.5" />
+                                <GradientStop Color="#22D3EE" Offset="1.0" />
+                            </LinearGradientBrush>
+                        </Path.Stroke>
+                        <Path.Effect>
+                            <DropShadowEffect Color="#38BDF8" BlurRadius="10" ShadowDepth="0" Opacity="0.9" />
+                        </Path.Effect>
+                    </Path>
+
+                    <!-- Inner luminous 4-point Gemini sparkle embedded on cursor -->
+                    <Path x:Name="CursorSparkle"
+                          Data="M 6,7 C 6.6,10.2 7.8,11.4 11,12 C 7.8,12.6 6.6,13.8 6,17 C 5.4,13.8 4.2,12.6 1,12 C 4.2,11.4 5.4,10.2 6,7 Z"
+                          Margin="1,1,0,0">
+                        <Path.Fill>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#93C5FD" Offset="0.0" />
+                                <GradientStop Color="#E879F9" Offset="0.5" />
+                                <GradientStop Color="#67E8F9" Offset="1.0" />
+                            </LinearGradientBrush>
+                        </Path.Fill>
+                    </Path>
+                </Grid>
+
+                <!-- Attached Collaborator Pill next to Cursor -->
+                <Border x:Name="CursorTagPill"
+                        Canvas.Left="20" Canvas.Top="18"
+                        Padding="8,3"
+                        CornerRadius="10"
+                        Background="#EB0B1020"
+                        BorderThickness="1.2">
+                    <Border.BorderBrush>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                            <GradientStop Color="#60A5FA" Offset="0.0" />
+                            <GradientStop Color="#A855F7" Offset="0.5" />
+                            <GradientStop Color="#22D3EE" Offset="1.0" />
+                        </LinearGradientBrush>
+                    </Border.BorderBrush>
+                    <Border.Effect>
+                        <DropShadowEffect Color="#000000" BlurRadius="10" ShadowDepth="2" Opacity="0.65" />
+                    </Border.Effect>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="✦ "
+                                   Foreground="#38BDF8"
+                                   FontWeight="Bold"
+                                   FontSize="10.5"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="CursorTagText"
+                                   Text="DeepLink"
+                                   Foreground="#F8FAFC"
+                                   FontFamily="Segoe UI Semibold"
+                                   FontSize="10.5"
+                                   MaxWidth="180"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </Canvas>
+        </Canvas>
+
+        <!-- Top-Center Floating HUD Pill -->
+        <Border x:Name="HudPill"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,12,0,0"
+                Padding="14,7"
+                CornerRadius="20"
+                Background="#E60B1020"
+                BorderThickness="1.2">
+            <Border.BorderBrush>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                    <GradientStop x:Name="PillStop1" Color="#60A5FA" Offset="0.0" />
+                    <GradientStop x:Name="PillStop2" Color="#A855F7" Offset="0.5" />
+                    <GradientStop x:Name="PillStop3" Color="#22D3EE" Offset="1.0" />
+                </LinearGradientBrush>
+            </Border.BorderBrush>
+            <Border.Effect>
+                <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="4" Opacity="0.65" />
+            </Border.Effect>
+
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <!-- Pulsing Gemini Sparkle / Status Dot -->
+                <Ellipse x:Name="StatusDot"
+                         Width="10" Height="10"
+                         Fill="#38BDF8"
+                         Margin="0,0,9,0"
+                         VerticalAlignment="Center" />
+
+                <TextBlock x:Name="HudHeaderText"
+                           Text="DeepLink Active"
+                           Foreground="#F8FAFC"
+                           FontFamily="Segoe UI Semibold"
+                           FontSize="12.5"
+                           VerticalAlignment="Center" />
+
+                <TextBlock Text=" · "
+                           Foreground="#64748B"
+                           FontSize="12.5"
+                           VerticalAlignment="Center" />
+
+                <TextBlock x:Name="HudActionText"
+                           Text="Watching desktop…"
+                           Foreground="#CBD5E1"
+                           FontFamily="Segoe UI"
+                           FontSize="12.5"
+                           MaxWidth="420"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+
+                <!-- ESC Stop / Paused Status Badge -->
+                <Border x:Name="EscHintBadge"
+                        Margin="12,0,0,0"
+                        Padding="7,2"
+                        CornerRadius="6"
+                        Background="#33EF4444"
+                        BorderBrush="#88F87171"
+                        BorderThickness="1"
+                        VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock x:Name="EscBadgeKeyText"
+                                   Text="ESC"
+                                   Foreground="#FCA5A5"
+                                   FontFamily="Segoe UI Semibold"
+                                   FontSize="10.5"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="EscBadgeRestText"
+                                   Text=" to stop"
+                                   Foreground="#E2E8F0"
+                                   FontFamily="Segoe UI"
+                                   FontSize="10.5"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

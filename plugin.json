@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "windows-computer-use",
+  "displayName": "DeepLink",
+  "version": "1.4.0",
+  "description": "Visual Windows computer-use for Antigravity: inspect all monitors at once, troubleshoot local or remote desktops with coordinate grids, human-in-the-loop pauses, Read-Only Observer Mode, and an instant ESC kill-switch.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "jupchurch0907",
+    "url": "https://github.com/jupchurch0907"
+  },
+  "homepage": "https://github.com/jupchurch0907/DeepLink",
+  "repository": "https://github.com/jupchurch0907/DeepLink",
+  "license": "MIT",
+  "keywords": [
+    "windows",
+    "computer-use",
+    "desktop",
+    "automation",
+    "mcp",
+    "multi-monitor",
+    "troubleshooting",
+    "remote-desktop"
+  ],
+  "suggestedPrompts": [
+    "Take a look at all my screens and tell me what I have open",
+    "Inspect the remote desktop session on my screen, diagnose the issue read-only, and ask me before making any changes",
+    "Look at my screen and highlight the setting I need to change"
+  ]
+}
