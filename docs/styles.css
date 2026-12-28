@@ -1506,9 +1506,31 @@
     text-decoration: underline;
   }
 
-  .legal-notice {
+  .footer-bottom {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
     padding-block-start: 1.25rem;
     border-block-start: 1px solid var(--border-subtle);
+  }
+
+  .footer-credit {
+    font-size: 0.92rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .footer-credit a {
+    font-weight: 600;
+    color: var(--accent-text);
+    text-decoration: none;
+  }
+
+  .footer-credit a:hover {
+    text-decoration: underline;
+  }
+
+  .legal-notice {
     max-inline-size: 78ch;
     font-size: 0.84rem;
     color: var(--text-muted);
