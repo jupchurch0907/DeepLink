@@ -2,100 +2,113 @@
 name: windows-computer-use
 description: >-
   DeepLink visual Windows computer-use (`desktop_*` tools): give Antigravity
-  eyes and hands across all connected Windows monitors with native UI Automation
-  trees, precision coordinate grids, multi-step action batching, smart visual
-  settle, interactive human-in-the-loop pauses (`desktop_pause_for_user`),
-  Read-Only Observer Mode, a glowing monitor frame + native custom DeepLink
-  cursor, a fast bundled `deeplink-operator` executor subagent, and an instant
-  global ESC kill-switch. Trigger whenever the user mentions DeepLink, asks
-  Antigravity to view or control their Windows desktop, or wants interaction
-  with apps, windows, or browser tabs already open on their PC.
+  eyes and hands across all connected Windows monitors with GPU DXGI capture,
+  native COM UIA3 trees, built-in native-resolution Windows OCR, semantic action
+  batching with `near_text` disambiguation, dual-contrast coordinate grids,
+  hardware dirty-rect visual settle, interactive human-in-the-loop pauses
+  (`desktop_pause_for_user`), Read-Only Observer Mode, a glowing monitor frame +
+  native custom DeepLink cursor, physical mouse takeover, a fast bundled
+  `deeplink-operator` executor subagent, and an instant global ESC kill-switch.
+  Trigger whenever the user mentions DeepLink, asks Antigravity to view or
+  control their Windows desktop, or wants interaction with apps, windows, or
+  browser tabs already open on their PC.
 ---
 
-# DeepLink: Visual Windows Computer Use
+# DeepLink v1.6: High-Speed Visual Windows Computer Use
 
 You have direct visual Windows desktop control through the **DeepLink** MCP
 server (`desktop_*` tools) and its bundled fast executor subagent
-(**`deeplink-operator`**, running on `flash`). DeepLink renders a glowing
-gradient frame, live HUD pill, native glowing DeepLink system cursor (with
-comet trail and click ripples), supports an amber human-in-the-loop pause state
-(`desktop_pause_for_user`) and host-enforced Read-Only Observer Mode, and arms
-a physical global **`ESC`** kill-switch.
+(**`deeplink-operator`**, running on `flash`). DeepLink uses GPU DXGI Desktop
+Duplication, native COM UIA3, and offline native-resolution Windows OCR
+(`Windows.Media.Ocr` running concurrently on every capture), renders a glowing
+gradient frame + custom cursor, supports warm-amber human-in-the-loop pauses
+(`desktop_pause_for_user`), host-enforced Read-Only Observer Mode, Skydive-style
+physical mouse takeover, and a physical global **`ESC`** kill-switch.
 
 ## 1. Orchestrator + Executor Pattern (Fast Mode)
 
 - **Multi-step workflows (2+ screen interactions):** Delegate to the bundled
   **`deeplink-operator`** subagent via `invoke_subagent` so rapid clicking,
-  scrolling, typing, and visual verification run on `flash` while your main
+  semantic batching, typing, and verification run on `flash` while your main
   conversation handles planning and synthesis. Pass:
-  1. The exact objective and stopping criteria (so the executor stops as soon
-     as the task is complete),
-  2. Target monitor index if known (otherwise it calls `all_monitors: true`),
-  3. Whether the run is **read-only** or **interactive** (and any approval
-     boundaries).
-  - When `deeplink-operator` pauses via `desktop_pause_for_user` for a login,
-    clarification, or approval, ask the user and resume the **same** subagent
-    via `send_message`.
+  1. The exact objective and stopping criteria,
+  2. Target monitor index or app/window name if known,
+  3. Whether the run is **read-only** or **interactive** (and approval boundaries).
+  - When `deeplink-operator` pauses via `desktop_pause_for_user` or
+    `PAUSED_USER_TAKEOVER`, ask the user and resume that **same** subagent via
+    `send_message`.
 - **Single-shot look or highlight:** For one quick check ("what is on my
   screen?") or pointing out a control, call `desktop_see_screen` /
   `desktop_highlight` directly, then call `desktop_end_session`.
 
-## 2. Multi-Monitor Workflow
+## 2. Smart Monitor & App Targeting
 
-- **User did NOT specify a monitor?** Call **`desktop_see_screen(all_monitors: true)`**
-  first to view **all connected displays simultaneously** in one labeled grid
-  with open windows grouped per monitor. Then switch directly to the relevant
-  display with `desktop_see_screen(monitor_index: N)` (which moves the glowing
-  DeepLink frame onto Monitor `N` automatically).
-- **User DID specify a monitor?** Call `desktop_list_monitors` if you do not
-  know its index, then target it via `desktop_see_screen(monitor_index: N)` or
-  `desktop_start_session(monitor_index: N, task_label: "...")`.
+- **User named an app or window?** Pass **`window_title`** or **`process_name`**
+  directly to `desktop_see_screen` — DeepLink locates that window across all
+  monitors (including restoring minimized windows onto their real display),
+  switches the glowing frame onto its monitor, and captures it in **1 turn**.
+- **User did NOT name a monitor or app?** Call
+  **`desktop_see_screen(all_monitors: true)`** once to view all displays in a
+  labeled grid, then switch with `desktop_see_screen(monitor_index: N)`.
 
-## 3. High-Speed Execution Playbook
+## 3. Skydive-Speed Execution Playbook
 
-- **Batch predictable steps:** Use **`desktop_run_actions`** to execute
-  multi-step sequences (`launch_app`, `wait_for`, `windows`, `click`, `type`,
-  `press_keys`, `scroll`, `move`, `drag`, `wait`) in one MCP call.
-- **Smart visual settle:** `see_after: true` on mutating tools and
-  `screenshot_after: true` on `desktop_run_actions` automatically wait for UI
-  repaints and loading spinners to stabilize (`wait_stable: true` by default).
-  For slower web apps or remote sessions, increase `wait_stable_ms` (for
-  example `3000`) instead of taking duplicate screenshots of loading spinners.
-- **Zero-image UI checks:** Use **`desktop_read_ui`** (~50 to 90ms, zero image)
-  for fast local Windows UIA inspection and **`desktop_wait_for`** instead of
-  fixed delays.
-- **Visual clarity & cleanup:** Pass short `label` strings on clicks, keep
-  `move_to_framed_monitor: true` when launching apps, use `desktop_highlight`
-  when only pointing something out, and **always call `desktop_end_session`**
-  when finished so the frame fades out and Windows' default cursor restores.
+- **Text-First, Visual-When-Needed:** Every capture automatically runs
+  **native-resolution Windows OCR in parallel with UIA3**, returning clean UI
+  states and clickable OCR labels inline in the tool text. Act directly from the
+  inline UIA3 + OCR output (or pass `include_image: false` for ~70ms text-only
+  snapshots) instead of burning extra turns inspecting offloaded screenshot
+  images unless visual layout/icons are actually needed.
+- **Semantic batching in `desktop_run_actions`:** Chain entire multi-step flows
+  in ONE MCP call using live local target resolution (~50-150ms/step):
+  - `element_name` / `automation_id` / `control_type` (live UIA3 + OCR fallback)
+  - `text: "..."` + optional **`near_text: "..."`** (live native-res Windows OCR
+    with row-weighted proximity — nails repeated buttons like `"Turn on"` near
+    `"Use Ferry"` across native apps, WebView2, Rust/Electron, browsers, RDP,
+    BeyondTrust, and VMs!)
+  - `wait_for` with `element_name`, `text`, `window_title`, `process_name`, or
+    `visual_change: true`
+  - Optional `direct_uia: true` for instant native UIA3 `Invoke`/`Toggle`/`SetValue`.
+  - Scroll `delta_y` in wheel notches (`-5` down, `+5` up).
+- **Hardware dirty-rect settle:** `see_after: true` and `screenshot_after: true`
+  compare against a pre-action baseline using DXGI dirty rects so captures snap
+  quickly without returning stale pre-navigation pages.
+- **Zero-image checks:** Use **`desktop_read_ui`** (~15-60ms, UIA3 with clean
+  pattern-verified focus, checked, selected, expanded states),
+  **`desktop_read_text`** (~40-80ms, native-res Windows OCR), or
+  **`include_image: false`** on `desktop_see_screen`/`desktop_run_actions` when
+  you only need UI state or exact text.
+- **Last-click crosshair & zoom:** `see_after` captures include a subtle magenta
+  crosshair (in the image only) at the exact clicked pixel for instant
+  self-correction; `region` crops support nested zooming and return lossless PNG
+  with a 50px dual-contrast grid.
 
-## 4. Custom Canvases, VMs, and Remote Desktop Viewers
+## 4. Custom Canvases, Browsers, VMs, and Remote Desktop Viewers
 
-When interacting with canvas-based apps, virtual machines, or remote desktop
-viewers (RDP, VNC, BeyondTrust) where local UI Automation does not see inside
-the rendered frame:
-
-- Pass **`grid: true, annotate: false`** (and **`full_resolution: true`** when
-  reading dense text or small buttons) on `desktop_see_screen` to overlay a
-  100px coordinate ruler grid on the captured image (invisible on the user's
-  real monitor) for accurate `(x, y)` clicking.
-- Use `region: {x, y, width, height}` to crop-zoom into dense areas.
-- If a remote or custom text box ignores `Ctrl+V` pasting, retry `desktop_type`
-  with `use_clipboard: false`.
+- Native-resolution Windows OCR runs automatically in parallel on every capture
+  (including browsers, hybrid/WebView/Rust/Electron apps, remote viewers like
+  RDP/VNC/BeyondTrust, VMs, and elevated Windows Security dialogs), listing
+  visible text with coordinates so you can click labels directly via
+  **`text: "..."`** (+ optional **`near_text: "..."`**) or read exact coordinates
+  from the dual-contrast 100px/50px ruler grid.
+- Use `region: {x, y, width, height}` to zoom cleanly into small UI controls.
+- DeepLink auto-disables blind `Ctrl+V` clipboard pasting in terminals and
+  remote sessions; you can still override with `use_clipboard: true/false`.
 
 ## 5. Human-in-the-Loop & Safety Guardrails
 
-- **Pause on Credentials, Unknowns, or Risky Changes (`desktop_pause_for_user`):**
-  Call `desktop_pause_for_user(reason: "...")` (switches the frame to warm
-  amber *"Your Turn"*, restores the standard Windows cursor, and disarms `ESC`)
-  whenever encountering login/PIN/MFA prompts, unfamiliar interfaces, or
-  destructive/system-changing steps, and wait for user input or confirmation.
+- **Pause on Credentials, UIPI/Admin Windows, Unknowns, or Risky Changes:**
+  Call `desktop_pause_for_user(reason: "...")` whenever encountering login/PIN/MFA
+  prompts, `ELEVATED WINDOW (UIPI)` warnings, Windows Security / Firewall / UAC
+  dialogs, unfamiliar interfaces, or destructive/system-changing steps, and wait
+  for user input.
 - **NEVER Sever Remote Access:** Do **not** disable or reset network adapters,
   modify IP/DNS/proxy/firewall settings, stop or restart remote support
   services, or reboot/logoff without explicit user approval.
-- **Immediate `ESC` Halt:** If any `desktop_*` tool returns `ABORTED_BY_ESC` or
-  `LOCKED_AFTER_ESC`, **STOP IMMEDIATELY**. Do not retry; tell the user right
-  away that you stopped because they pressed `ESC`.
+- **Immediate Halt on `ESC` or Physical Mouse Takeover:** If any `desktop_*`
+  tool returns `ABORTED_BY_ESC`, `LOCKED_AFTER_ESC`, or `PAUSED_USER_TAKEOVER`,
+  **STOP IMMEDIATELY**. Do not retry; inform the user right away.
 - **Respect Read-Only Observer Mode:** If a tool returns
-  `READ_ONLY_OBSERVER_MODE`, stay strictly in read-only inspection and
-  `desktop_highlight` mode.
+  `READ_ONLY_OBSERVER_MODE`, stay strictly read-only and highlight-only.
+- **Clean Finish:** Always call `desktop_end_session` when finished (unless
+  paused for the user).

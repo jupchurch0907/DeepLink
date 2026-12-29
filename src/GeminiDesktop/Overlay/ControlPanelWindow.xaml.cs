@@ -75,11 +75,29 @@ public partial class ControlPanelWindow : Window
         try
         {
             CustomCursorCheck.IsChecked = _controller.ShowCustomCursor;
-            TurboModeCheck.IsChecked = _controller.TurboMode;
+            SmoothGlideCheck.IsChecked = _controller.SmoothCursorGlide;
+            NativeOcrCheck.IsChecked = _controller.EnableNativeOcr;
+            MouseTakeoverCheck.IsChecked = _controller.YieldOnMouseMove;
             ReadOnlyObserverCheck.IsChecked = _controller.ReadOnlyObserverMode;
             LockMonitorCheck.IsChecked = _controller.RestrictToFramedMonitor;
-            SmoothGlideCheck.IsChecked = _controller.SmoothCursorGlide;
             HardEscLockCheck.IsChecked = _controller.RequireManualResumeAfterEsc;
+
+            string tag = _controller.SpeedProfile.ToString();
+            foreach (ComboBoxItem item in SpeedProfileCombo.Items)
+            {
+                if (string.Equals(item.Tag?.ToString(), tag, StringComparison.OrdinalIgnoreCase))
+                {
+                    SpeedProfileCombo.SelectedItem = item;
+                    break;
+                }
+            }
+
+            SpeedProfileHint.Text = _controller.SpeedProfile switch
+            {
+                SpeedProfile.Hyper => "16ms micro-glide, 12ms batch pacing, crisp 1280px",
+                SpeedProfile.Turbo => "32ms brisk glide, fast settle, crisp 1280px",
+                _ => "60ms smooth glide, full visual cues, crisp 1280px"
+            };
         }
         finally
         {
@@ -130,7 +148,7 @@ public partial class ControlPanelWindow : Window
                     StatusBadge.Background = new SolidColorBrush(Color.FromRgb(14, 42, 71));
                     StatusBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(56, 189, 248));
                     StatusIndicatorDot.Fill = new SolidColorBrush(Color.FromRgb(56, 189, 248));
-                    StatusBadgeText.Text = $"Active · Monitor {monitor.Index}";
+                    StatusBadgeText.Text = $"Active ({_controller.SpeedProfile}) · Mon {monitor.Index}";
                 }
                 break;
 
@@ -166,6 +184,16 @@ public partial class ControlPanelWindow : Window
         }
     }
 
+    private void SpeedProfileCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressSelectionEvent) return;
+        if (SpeedProfileCombo.SelectedItem is ComboBoxItem item &&
+            Enum.TryParse<SpeedProfile>(item.Tag?.ToString(), ignoreCase: true, out var profile))
+        {
+            _controller.SpeedProfile = profile;
+        }
+    }
+
     private void RefreshMonitorsBtn_Click(object sender, RoutedEventArgs e) => RefreshMonitors();
 
     private async void TestFrameBtn_Click(object sender, RoutedEventArgs e)
@@ -185,10 +213,11 @@ public partial class ControlPanelWindow : Window
     {
         if (!IsLoaded || _suppressSelectionEvent) return;
         _controller.ShowCustomCursor = CustomCursorCheck.IsChecked == true;
-        _controller.TurboMode = TurboModeCheck.IsChecked == true;
+        _controller.SmoothCursorGlide = SmoothGlideCheck.IsChecked == true;
+        _controller.EnableNativeOcr = NativeOcrCheck.IsChecked == true;
+        _controller.YieldOnMouseMove = MouseTakeoverCheck.IsChecked == true;
         _controller.ReadOnlyObserverMode = ReadOnlyObserverCheck.IsChecked == true;
         _controller.RestrictToFramedMonitor = LockMonitorCheck.IsChecked == true;
-        _controller.SmoothCursorGlide = SmoothGlideCheck.IsChecked == true;
         _controller.RequireManualResumeAfterEsc = HardEscLockCheck.IsChecked == true;
     }
 

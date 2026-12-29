@@ -28,16 +28,15 @@ Because DeepLink runs locally as an Antigravity plugin, it runs on your existing
 
 ---
 
-## Key Features (v1.5.0)
+## Key Features (v1.6.0)
 
-- **Orchestrator + Fast Executor Architecture (`deeplink-operator`):** Bundles a dedicated `flash` executor subagent (`agents/deeplink-operator.md`) alongside eager-loaded core MCP tools. Your main Antigravity chat stays on your chosen model for high-level planning while multi-step desktop clicking, scrolling, and reading run rapidly on `flash` at a fraction of the latency and quota cost.
-- **Native Glowing DeepLink Cursor (No Double Cursor):** Swaps the active Windows system cursor cleanly to a high-DPI 32-bit ARGB glowing DeepLink pointer during live sessions (no standard white arrow sitting on top), surrounded by a 60 FPS WPF halo, comet trail, click ripples, and attached action label pill. Restores your normal Windows cursor immediately on Pause, `ESC`, End Session, Observer Mode, or exit.
-- **Glowing Click-Through Monitor Frame:** Hardware-accelerated animated gradient border and top-center live HUD pill around the active monitor, excluded from screenshots via `WDA_EXCLUDEFROMCAPTURE` so Antigravity always sees a clean screen.
-- **Auto-Grid & Smart Visual Settle (`wait_stable`):** Automatically overlays a clean 100px coordinate ruler grid onto screenshots of browsers, remote viewers, and sparse-UIA screens (invisible on your actual display) for first-try click accuracy, and watches lightweight frame diffs so slow web pages finish rendering before capturing.
-- **Fast Cached Windows UI Automation + Action Batching:** Combines batched `CacheRequest` UIA snapshots (~50 to 90ms), Set-of-Mark element numbering, persistent Named Pipe IPC (<1ms warm), and single-call multi-step `desktop_run_actions` batching.
-- **Interactive Pause & Hand-Off (`desktop_pause_for_user`):** Shifts the frame to warm amber (*"Your Turn"*), restores the standard Windows cursor, and disarms `ESC` whenever you need to enter credentials or confirm a step.
-- **Host-Enforced Read-Only Observer Mode:** Toggleable from the Control Panel or System Tray. Displays a teal Observer frame and blocks all clicks, keystrokes, and app launches at the host level while still allowing screen viewing and `desktop_highlight` callouts.
-- **Instant Physical `ESC` Kill-Switch:** Low-level global keyboard hook (`WH_KEYBOARD_LL`) immediately halts active automation, releases held modifier keys or mouse buttons, restores the standard cursor, flashes the frame red, and latches `ABORTED_BY_ESC`.
+- **GPU-Accelerated DXGI Capture & Hardware Dirty-Rect Settle:** Uses zero-dependency COM `IDXGIOutputDuplication` (~3–6ms warm capture, ~2ms dirty-rect polling, automatic GDI fallback on HDR/rotated outputs) with pre-action baseline comparison so captures snap as soon as the new UI finishes painting.
+- **3-Way Parallel Capture (DXGI + Native COM UIA3 + Native-Resolution Windows OCR):** Captures GPU pixels, single-IPC COM UIA3 trees (with popup/dropdown discovery, Z-order occlusion filtering, and clean pattern-verified states), and offline 1:1 native-resolution `Windows.Media.Ocr` **all concurrently** — zero external NuGet packages, zero API keys, and ~100ms end-to-end.
+- **Semantic Action Batching + `near_text` Disambiguation:** Chain multi-step desktop workflows inside a single `desktop_run_actions` call using live local `element_name`/`automation_id` (UIA3), `text` (native-res OCR with fuzzy confusable fallback), `near_text` (row-weighted proximity for repeated buttons like *"Turn on"* or *"Edit"*), `wait_for(element_name/text/visual_change)`, and optional `direct_uia` invocation.
+- **Speed Profiles (Balanced / Turbo / Hyper) + 1ms High-Resolution Timing:** Eliminates Windows' default 15.6ms `Task.Delay` quantization via `timeBeginPeriod(1)` and chunked SendInput bursts while keeping crisp 1280px capture across every speed tier.
+- **Orchestrator + Fast Executor Architecture (`deeplink-operator`):** Bundles a dedicated `flash` executor subagent (`agents/deeplink-operator.md`) alongside eager-loaded core MCP tools (`desktop_see_screen`, `desktop_read_ui`, `desktop_click`, `desktop_type`, `desktop_run_actions`, `desktop_pause_for_user`, `desktop_end_session`). Supports text-first execution (`include_image: false` / inline UIA3 + OCR) to slash LLM round-trips while keeping crisp screenshots and nested lossless PNG zoom crops available whenever visual context is needed.
+- **Native Glowing DeepLink Cursor & Dual-Contrast Precision Grid:** Swaps the active Windows cursor cleanly to a high-DPI 32-bit ARGB glowing DeepLink pointer during live sessions (with halo, comet trail, click ripples, and attached action pill). Screenshots automatically include a dual-contrast 100px/50px ruler grid (readable on both pure-white and dark-mode UIs) and a magenta last-click crosshair marker for instant self-correction.
+- **Skydive-Style Physical Mouse Takeover + Instant `ESC` Kill-Switch:** Moving or clicking your physical mouse during active control yields immediately into warm amber *"Your Turn"* pause mode, alongside a low-level `WH_KEYBOARD_LL` global `ESC` kill-switch, `desktop_pause_for_user` hand-offs, UIPI elevated-window warnings, and host-enforced **Read-Only Observer Mode**.
 
 ---
 
@@ -149,8 +148,10 @@ DeepLink shows its live state around the target monitor at all times:
 Open the **DeepLink Control Panel** anytime from the Start Menu (**DeepLink Control Panel**) or by clicking the DeepLink icon in your Windows System Tray:
 
 - **Target Monitor & Preview Frame:** Choose your default framed display and preview the overlay before starting a session.
+- **Speed Profile (Balanced / Turbo / Hyper):** Pick between smooth visual glides (`Balanced`), brisk default execution (`Turbo`), or Skydive-speed 16ms micro-glides and 12ms batch pacing (`Hyper`) — with crisp 1280px capture across all three modes.
 - **Custom Glowing DeepLink Cursor:** Toggle the native glowing DeepLink cursor, halo, comet trail, and attached action pill on or off.
-- **Turbo Speed Mode:** Tightens action timing and cursor glide speeds for faster desktop workflows.
+- **Windows Native OCR (Native-Res Parallel):** Runs offline Windows 10/11 OCR in parallel with UIA3 on every capture so browsers, hybrid/WebView/Electron apps, remote desktops, and security dialogs are immediately readable and clickable by text.
+- **Yield Control on Physical Mouse Move:** Automatically pauses DeepLink into warm amber *"Your Turn"* mode the instant you move or click your physical mouse.
 - **Restrict Clicks Inside Framed Monitor:** Clamps mouse targets strictly inside the active framed display.
 - **Smooth Cursor Glide:** Animates pointer movement smoothly between targets so you can follow every click visually.
 - **Read-Only Observer Mode:** Host-enforced safety toggle that blocks all input actions while allowing screen reading and highlights.
@@ -161,27 +162,28 @@ Open the **DeepLink Control Panel** anytime from the Start Menu (**DeepLink Cont
 
 ## Available MCP Tools
 
-DeepLink exposes 17 tools under the `windows-computer-use_desktop` MCP server (the 6 most common tools are eager-loaded by default):
+DeepLink exposes 18 tools under the `windows-computer-use_desktop` MCP server (the 7 most common tools are eager-loaded by default):
 
 | Tool | Eager | Description |
 | :--- | :---: | :--- |
-| `desktop_see_screen` | Yes | Captures one monitor (or all monitors via `all_monitors: true`) with optional UIA boxes, 100px coordinate grid, full resolution, region zoom, or `wait_stable`. |
-| `desktop_read_ui` | Yes | Fast (~50 to 90ms) zero-image Windows UI Automation tree and open window scan. |
-| `desktop_click` | Yes | Clicks by UIA `element_id` or `(x, y)` coordinates with optional modifiers, `see_after`, and automatic smart visual settle (`wait_stable`). |
-| `desktop_type` | Yes | Types Unicode text (with automatic clipboard paste for longer text and clipboard restoration). |
-| `desktop_run_actions` | Yes | Executes a multi-step sequence of actions in a single MCP tool call with smart settle before the final screenshot. |
-| `desktop_end_session` | Yes | Ends the session, disarms `ESC`, fades out the overlay, and restores the standard Windows cursor. |
-| `desktop_list_monitors` | No | Lists connected Windows monitors with 1-based index, resolution, position, and primary flag. |
-| `desktop_start_session` | No | Activates the glowing monitor frame, native DeepLink cursor, and global `ESC` kill-switch. |
-| `desktop_pause_for_user` | No | Hands input cleanly back to the user (amber frame, restores standard cursor, disarms `ESC`). |
-| `desktop_wait_for` | No | Event-driven polling until a matching window title, process, or UI element appears. |
-| `desktop_move_or_drag` | No | Smoothly hovers or drags between targets. |
-| `desktop_scroll` | No | Scrolls vertically or horizontally at a target element or coordinate. |
+| `desktop_see_screen` | Yes | Captures one monitor (DXGI + UIA3 + native-res OCR), auto-jumps via `window_title`/`process_name`, captures all monitors via `all_monitors: true`, zooms nested regions, or runs fast text-only scans via `include_image: false`. |
+| `desktop_read_ui` | Yes | Ultra-fast (~15–60ms) zero-image UIA3 interactive element + window state scan (never affects screenshot coordinate scaling). |
+| `desktop_click` | Yes | Clicks by `element_id`, semantic `element_name`/`automation_id`, native-res OCR `text` (+ optional `near_text` anchor), or `(x, y)` / normalized `0..1000` coords with `direct_uia`, `see_after`, last-click crosshair, and DXGI visual settle. |
+| `desktop_type` | Yes | Types Unicode text via chunked SendInput bursts + race-free async clipboard restore (auto-safe for terminals & remote sessions), targeting by `element_id`, `element_name`, `target_text`, `near_text`, or `(x, y)`. |
+| `desktop_run_actions` | Yes | Executes a multi-step semantic workflow in a single MCP tool call with local UIA3/OCR/`near_text` resolution, mid-batch `wait_for`, DXGI settle, and automatic failure recovery capture. |
+| `desktop_pause_for_user` | Yes | Hands input cleanly back to the user (warm amber *"Your Turn"* frame, restores standard cursor, disarms `ESC`). |
+| `desktop_end_session` | Yes | Ends the session, disarms `ESC`/mouse takeover, fades out the overlay, and restores the standard Windows cursor. |
+| `desktop_read_text` | No | Fast (~40–80ms) zero-image offline native-res Windows OCR scan returning every visible line and coordinate. |
+| `desktop_list_monitors` | No | Lists connected Windows monitors with 1-based index, resolution, speed profile, UIA/OCR status, and targeted monitor. |
+| `desktop_start_session` | No | Activates the glowing monitor frame, native DeepLink cursor, and global `ESC`/mouse takeover hooks. |
+| `desktop_wait_for` | No | Event-driven polling until a matching window, UIA3 `element_name`, OCR `text`, or DXGI `visual_change` settles. |
+| `desktop_move_or_drag` | No | Smoothly hovers or drags between any `element_id`, `element_name`, `text` (+ `near_text`), or coordinate targets. |
+| `desktop_scroll` | No | Scrolls vertically or horizontally in wheel notches (auto-normalizes pixel inputs) at a target element, text, or point. |
 | `desktop_press_keys` | No | Sends a single key or shortcut chord (for example `Ctrl+S`, `Alt+Tab`, `Enter`). |
-| `desktop_windows` | No | Lists, focuses, maximizes, minimizes, or moves windows onto the framed monitor. |
-| `desktop_launch_app` | No | Launches an app, file, folder, or URL and moves it onto the framed monitor. |
-| `desktop_clipboard` | No | Reads or writes plain text on the Windows clipboard. |
-| `desktop_highlight` | No | Draws a glowing labeled callout box on screen without clicking. |
+| `desktop_windows` | No | Lists open windows (with monitor & Admin/UIPI status), or focuses, maximizes, minimizes, or moves windows onto the framed monitor. |
+| `desktop_launch_app` | No | Launches an app, file, folder, or URL and automatically moves/focuses its window onto the framed monitor. |
+| `desktop_clipboard` | No | Reads or writes plain text on the Windows clipboard on the existing STA dispatcher. |
+| `desktop_highlight` | No | Draws a glowing labeled callout box on any UIA element, OCR text (+ `near_text`), or coordinate without clicking. |
 
 ---
 
@@ -242,8 +244,8 @@ dotnet publish .\src\GeminiDesktop\GeminiDesktop.csproj -c Release -o .\dist --n
 To publish a new GitHub Release automatically via GitHub Actions (`.github/workflows/release.yml`), tag a commit with a `v`-prefixed version and push the tag:
 
 ```powershell
-git tag v1.5.0
-git push origin v1.5.0
+git tag v1.6.0
+git push origin v1.6.0
 ```
 
 GitHub Actions builds a self-contained `win-x64` release bundle, computes its SHA-256 checksum, and creates the GitHub Release with `DeepLink-win-x64.zip` and `DeepLink-win-x64.zip.sha256` attached.

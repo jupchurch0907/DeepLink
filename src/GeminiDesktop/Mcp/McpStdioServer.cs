@@ -136,15 +136,15 @@ public static class McpStdioServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "deeplink",
-                ["version"] = "1.5.0"
+                ["version"] = "1.6.0"
             },
             ["instructions"] =
-                "DeepLink controls the user's Windows desktop inside a glowing monitor frame with a custom DeepLink cursor and global ESC kill-switch. " +
-                "If the user does not specify a monitor, call desktop_see_screen(all_monitors=true) first, then switch with desktop_see_screen(monitor_index=N). " +
-                "For remote desktop viewers (BeyondTrust, RDP, VNC) or custom fullscreen UIs without UIA, pass grid=true and annotate=false on desktop_see_screen for pinpoint pixel accuracy. " +
-                "When you hit an unfamiliar mode, operator prompt, credential/PIN dialog, or risky action, call desktop_pause_for_user(reason) to hand control cleanly back to the user and ask in chat before continuing. " +
-                "Never sever remote access (network, firewall, remote-support service, reboot) without explicit user approval. " +
-                "If any tool returns ABORTED_BY_ESC, STOP IMMEDIATELY and report to the user."
+                "DeepLink v1.6 controls the user's Windows desktop with GPU DXGI capture, native COM UIA3, native-resolution Windows OCR (running in parallel on every capture), glowing monitor frame, custom DeepLink cursor, physical mouse takeover, and global ESC kill-switch. " +
+                "FASTEST WORKFLOW: (1) If the user names an app/window, pass window_title or process_name directly to desktop_see_screen to auto-target its monitor in 1 turn; otherwise pass all_monitors=true. " +
+                "(2) Act directly from the inline UIA3 + OCR text output whenever possible without wasting extra turns inspecting offloaded screenshot files (pass include_image=false for ~70ms text/UI-only scans). " +
+                "(3) Chain multi-step UI sequences inside ONE desktop_run_actions call using semantic element_name (UIA3) or text (native-res OCR) + optional near_text (for repeated buttons like 'Turn on' or 'Edit') plus wait_for(element_name/text/visual_change). " +
+                "(4) Call desktop_pause_for_user(reason) on credentials, MFA, elevated/UIPI prompts, or risky changes. " +
+                "Never sever remote access without explicit user approval. If any tool returns ABORTED_BY_ESC or PAUSED_USER_TAKEOVER, STOP IMMEDIATELY and report to the user."
         };
         return MakeResult(idNode, result);
     }
@@ -168,6 +168,7 @@ public static class McpStdioServer
             "desktop_end_session" => "end_session",
             "desktop_see_screen" => "see_screen",
             "desktop_read_ui" => "read_ui",
+            "desktop_read_text" => "read_text",
             "desktop_wait_for" => "wait_for",
             "desktop_click" => "click",
             "desktop_move_or_drag" => "move_or_drag",
@@ -222,11 +223,9 @@ public static class McpStdioServer
 
     private static async Task<IpcResponse> SendToHostWithAutoStartAsync(IpcRequest req)
     {
-        // Fast path: reuse persistent Named Pipe connection
         var resp = await TryPersistentRoundTripAsync(req, 400);
         if (resp != null) return resp;
 
-        // Auto-launch the GUI Overlay & Tray Host in background if not running yet
         try
         {
             string exePath = Environment.ProcessPath
@@ -247,7 +246,7 @@ public static class McpStdioServer
 
         for (int i = 0; i < 24; i++)
         {
-            await Task.Delay(220);
+            await Task.Delay(200);
             resp = await TryPersistentRoundTripAsync(req, 1200);
             if (resp != null) return resp;
         }
@@ -334,11 +333,11 @@ public static class McpStdioServer
         return new JsonArray
         {
             Tool("desktop_list_monitors",
-                "List all connected Windows monitors with their 1-based index, resolution, position (Left/Center/Right), primary flag, and which monitor is currently targeted.",
+                "List all connected Windows monitors with their 1-based index, resolution, position, primary flag, speed profile, and targeted monitor.",
                 Schema(new JsonObject())),
 
             Tool("desktop_start_session",
-                "Activate the glowing visual desktop frame + custom DeepLink cursor on the target monitor and arm the global ESC kill-switch.",
+                "Activate the glowing visual desktop frame + custom DeepLink cursor on the target monitor and arm ESC/mouse takeover.",
                 Schema(new JsonObject
                 {
                     ["monitor_index"] = Prop("integer", "Optional 1-based monitor index from desktop_list_monitors."),
@@ -346,32 +345,37 @@ public static class McpStdioServer
                 })),
 
             Tool("desktop_pause_for_user",
-                "Cleanly pause desktop control and hand input back to the user (switches frame to warm amber 'Your Turn', hides DeepLink cursor, disarms ESC). Use whenever you encounter an unfamiliar screen/mode, need operator credentials/PIN/card input, or want user confirmation before making a risky change.",
+                "Cleanly pause desktop control and hand input back to the user (switches frame to warm amber 'Your Turn', restores Windows cursor, disarms ESC). Use for credentials/PIN/MFA, elevated UIPI prompts, unfamiliar screens, or risky confirmations.",
                 Schema(new JsonObject
                 {
-                    ["reason"] = Prop("string", "Short message shown in the amber HUD pill (e.g. 'Waiting for operator login' or 'Confirm before restarting service').")
+                    ["reason"] = Prop("string", "Short message shown in the amber HUD pill.")
                 })),
 
             Tool("desktop_end_session",
-                "End the active computer-use session, disarm ESC, and hide the glowing monitor frame + custom cursor. Always call when done.",
+                "End the active computer-use session, disarm ESC/mouse takeover, and hide the glowing monitor frame + custom cursor. Always call when done.",
                 Schema(new JsonObject())),
 
             Tool("desktop_see_screen",
-                "Capture the framed monitor (screenshot + numbered Windows UI Automation elements), OR pass all_monitors=true to view ALL connected monitors simultaneously in one labeled panoramic grid when the user didn't specify a monitor.",
+                "Capture the framed monitor (DXGI GPU screenshot + UIA3 elements + native-resolution Windows OCR in parallel), OR pass window_title/process_name to auto-jump to that app's monitor in 1 turn, OR pass all_monitors=true for a panoramic grid, OR pass include_image=false for an ultra-fast ~70ms UIA3+OCR snapshot without an image.",
                 Schema(new JsonObject
                 {
-                    ["all_monitors"] = Prop("boolean", "Set true to capture ALL connected monitors at once into a single labeled overview grid (ideal when the user says 'look at my screen' without naming a monitor)."),
-                    ["monitor_index"] = Prop("integer", "Optional 1-based monitor index to switch the glowing DeepLink frame onto and capture in one step."),
-                    ["grid"] = Prop("boolean", "Overlay a translucent 100px precision coordinate ruler grid on the captured image (invisible on the user's monitor). Auto-enabled for browsers, remote desktop viewers, and sparse-UIA screens; pass true/false to force."),
-                    ["annotate"] = Prop("boolean", "Draw numbered [1]..[N] Set-of-Mark boxes over interactive UI elements (default true; consider false alongside grid=true inside remote desktop canvases)."),
-                    ["include_ui_tree"] = Prop("boolean", "Include numbered UI Automation elements in the text output (default true)."),
-                    ["full_resolution"] = Prop("boolean", "Capture native resolution instead of downscaled fast image (default false; use true for tiny text/logs or remote sessions)."),
-                    ["wait_stable"] = Prop("boolean", "Wait briefly until screen repaints/loading spinners settle before capturing (default false on standalone see_screen; auto-enabled on see_after)."),
-                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability when wait_stable is true (default 1200-2000ms)."),
+                    ["all_monitors"] = Prop("boolean", "Capture ALL connected monitors at once into a labeled overview grid."),
+                    ["monitor_index"] = Prop("integer", "Optional 1-based monitor index to switch the glowing frame onto and capture in one step."),
+                    ["window_title"] = Prop("string", "Auto-locate a window containing this title across all monitors, switch the frame to its monitor, and capture it in 1 turn."),
+                    ["process_name"] = Prop("string", "Auto-locate a window of this process (e.g. 'chrome', 'msedge', 'notepad', 'sra-con'), switch to its monitor, and capture in 1 turn."),
+                    ["focus_window"] = Prop("boolean", "When window_title or process_name matches, also bring it to foreground (default true)."),
+                    ["include_image"] = Prop("boolean", "Attach screenshot image (default true). Set false for an ultra-fast text-only UIA3 + native-res OCR snapshot with zero image offload."),
+                    ["grid"] = Prop("boolean", "Overlay a dual-contrast 100px (50px on tight crops) coordinate ruler grid. Auto-enabled for browsers, remote viewers, and sparse-UIA screens."),
+                    ["annotate"] = Prop("boolean", "Draw numbered [1]..[N] Set-of-Mark boxes over UIA3 elements (auto-disabled on remote canvases to reduce clutter)."),
+                    ["include_ui_tree"] = Prop("boolean", "Include numbered UIA3 interactive elements with clean state flags in text output (default true)."),
+                    ["ocr"] = Prop("boolean", "Run built-in native-resolution Windows OCR in parallel (default true when Native OCR is enabled; set false to skip)."),
+                    ["full_resolution"] = Prop("boolean", "Capture native resolution instead of crisp 1280px image (default false)."),
+                    ["wait_stable"] = Prop("boolean", "Wait briefly using DXGI dirty-rect settle before capturing (default false on standalone see_screen; auto-enabled on see_after)."),
+                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability when wait_stable is true."),
                     ["region"] = new JsonObject
                     {
                         ["type"] = "object",
-                        ["description"] = "Optional crop region in previous screenshot coordinates to zoom into small UI or logs.",
+                        ["description"] = "Optional crop region in previous screenshot coordinates (supports nested crops; returns lossless PNG with 50px grid when small).",
                         ["properties"] = new JsonObject
                         {
                             ["x"] = Prop("integer", "Left X"),
@@ -383,28 +387,41 @@ public static class McpStdioServer
                 })),
 
             Tool("desktop_read_ui",
-                "Ultra-fast (~50ms) zero-image UI tree + open window scan on the framed monitor. Refreshes clickable element_ids without sending a screenshot — ideal for quick verification or finding buttons.",
+                "Ultra-fast (~15-60ms) zero-image UIA3 interactive element + window state scan on the framed monitor (does not affect pixel coordinate scaling from the last screenshot).",
+                Schema(new JsonObject())),
+
+            Tool("desktop_read_text",
+                "Fast (~40-80ms) zero-image offline Windows Native OCR scan returning every readable text line and its screen coordinates — ideal for reading logs, terminals, error dialogs, or RDP/browser text with 100% fidelity.",
                 Schema(new JsonObject())),
 
             Tool("desktop_wait_for",
-                "Smart event-driven wait: polls every 100ms until a matching window or UI element appears (much faster than fixed waits), optionally returning a fresh screenshot immediately.",
+                "Event-driven wait: polls for a matching window, UIA3 element_name, OCR text, or DXGI visual_change, optionally returning a fresh screenshot immediately.",
                 Schema(new JsonObject
                 {
                     ["window_title"] = Prop("string", "Wait until a visible window title contains this text."),
-                    ["process_name"] = Prop("string", "Wait until a window of this process appears (e.g. 'notepad', 'msedge')."),
-                    ["element_name"] = Prop("string", "Wait until an interactive UI element name/value contains this text."),
+                    ["process_name"] = Prop("string", "Wait until a window of this process appears."),
+                    ["element_name"] = Prop("string", "Wait until an interactive UIA3 element name/value matches."),
+                    ["text"] = Prop("string", "Wait until this visible text appears anywhere on screen via Windows Native OCR (works in browsers & RDP!)."),
+                    ["visual_change"] = Prop("boolean", "Wait until DXGI detects a visual update on the monitor and settles."),
                     ["timeout_ms"] = Prop("integer", "Max wait time in ms (default 5000)."),
                     ["see_after"] = Prop("boolean", "Attach a fresh screenshot + UI tree as soon as matched (default true).")
                 })),
 
             Tool("desktop_click",
-                "Click a UI element or coordinate on the framed monitor with custom Gemini cursor glide, click burst, and optional immediate follow-up screenshot.",
+                "Click a target by element_id, semantic element_name/automation_id (live UIA3 + OCR fallback), visible OCR text (with optional near_text anchor for repeated buttons!), or (x, y) / normalized 0..1000 coordinates. Draws a magenta last-click crosshair on see_after screenshots for instant self-correction.",
                 Schema(new JsonObject
                 {
-                    ["element_id"] = Prop("integer", "Preferred: element ID from the latest desktop_see_screen or desktop_read_ui."),
-                    ["x"] = Prop("integer", "Screenshot X coordinate (0..imageWidth) if not using element_id."),
-                    ["y"] = Prop("integer", "Screenshot Y coordinate (0..imageHeight) if not using element_id."),
-                    ["normalized"] = Prop("boolean", "Set true if passing normalized 0..1000 coordinates instead of screenshot pixels."),
+                    ["element_id"] = Prop("integer", "Element ID from latest desktop_see_screen or desktop_read_ui."),
+                    ["element_name"] = Prop("string", "Semantic UIA3 element name (auto-refreshes UIA3 live, falls back to OCR!)."),
+                    ["automation_id"] = Prop("string", "Exact or partial UIA3 AutomationId."),
+                    ["control_type"] = Prop("string", "Optional UIA3 ControlType filter (e.g. 'Button', 'Edit', 'MenuItem', 'CheckBox')."),
+                    ["text"] = Prop("string", "Visible word or multi-word phrase to click via built-in native-res Windows OCR (works across native apps, WebViews, browsers, Electron, RDP, BeyondTrust, VMs!)."),
+                    ["near_text"] = Prop("string", "Optional nearby label (e.g. 'Use Ferry') to disambiguate repeated buttons/controls on the same screen by row-weighted proximity."),
+                    ["match_index"] = Prop("integer", "0-based match index when multiple items match element_name or text (default 0)."),
+                    ["x"] = Prop("integer", "Screenshot X coordinate (0..imageWidth) if not using semantic/ID target."),
+                    ["y"] = Prop("integer", "Screenshot Y coordinate (0..imageHeight)."),
+                    ["normalized"] = Prop("boolean", "Set true if passing normalized 0..1000 coordinates (works on full screen AND zoomed region crops)."),
+                    ["direct_uia"] = Prop("boolean", "Optional: invoke native UIA3 Invoke/Toggle/Select pattern directly without mouse travel (falls back to mouse click if unsupported)."),
                     ["button"] = PropEnum("Mouse button (default left).", "left", "right", "middle"),
                     ["clicks"] = Prop("integer", "Number of clicks: 1, 2, or 3 (default 1)."),
                     ["modifiers"] = new JsonObject
@@ -414,51 +431,72 @@ public static class McpStdioServer
                         ["items"] = new JsonObject { ["type"] = "string" }
                     },
                     ["label"] = Prop("string", "Short visual action label shown on the HUD and custom cursor."),
-                    ["see_after"] = Prop("boolean", "Return an updated screenshot + UI tree immediately after clicking (saves a full model turn!)."),
-                    ["wait_stable"] = Prop("boolean", "Wait dynamically until the UI stops loading/animating before snapping see_after (default true unless settle_ms is set)."),
-                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability (default 1200ms in Turbo, 1800ms in Balanced)."),
+                    ["see_after"] = Prop("boolean", "Return updated UIA3 + OCR + screenshot immediately after clicking (with last-click crosshair marker)."),
+                    ["include_image"] = Prop("boolean", "When see_after is true, include screenshot image (default true). Set false for fast UIA3+OCR text-only verification."),
+                    ["wait_stable"] = Prop("boolean", "Wait dynamically via DXGI dirty-rect settle before snapping see_after (default true unless settle_ms is set)."),
+                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability."),
                     ["settle_ms"] = Prop("integer", "Optional fixed settle delay in ms before see_after capture.")
                 })),
 
             Tool("desktop_move_or_drag",
-                "Smoothly glide the Gemini cursor to hover or drag from a start target to a drop target.",
+                "Move/hover or drag between any targets (element_id, element_name, text + optional near_text, or x/y coordinates).",
                 Schema(new JsonObject
                 {
                     ["element_id"] = Prop("integer", "Start/hover element ID."),
+                    ["element_name"] = Prop("string", "Start/hover UIA3 element name."),
+                    ["text"] = Prop("string", "Start/hover visible OCR text."),
+                    ["near_text"] = Prop("string", "Optional nearby label to disambiguate the start target."),
                     ["x"] = Prop("integer", "Start/hover screenshot X."),
                     ["y"] = Prop("integer", "Start/hover screenshot Y."),
-                    ["drag"] = Prop("boolean", "Set true to drag to (to_x, to_y) or to_element_id."),
+                    ["normalized"] = Prop("boolean", "Interpret x/y and to_x/to_y as normalized 0..1000."),
+                    ["drag"] = Prop("boolean", "Set true to drag to target."),
                     ["to_element_id"] = Prop("integer", "Drop target element ID."),
+                    ["to_element_name"] = Prop("string", "Drop target UIA3 element name."),
+                    ["to_text"] = Prop("string", "Drop target visible OCR text."),
+                    ["to_near_text"] = Prop("string", "Optional nearby label to disambiguate the drop target."),
                     ["to_x"] = Prop("integer", "Drop target screenshot X."),
                     ["to_y"] = Prop("integer", "Drop target screenshot Y."),
                     ["button"] = PropEnum("Mouse button for drag (default left).", "left", "right", "middle"),
-                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after completing the move/drag.")
+                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after completing.")
                 })),
 
             Tool("desktop_scroll",
-                "Scroll vertically and/or horizontally at the current cursor or a target element/point.",
+                "Scroll vertically and/or horizontally at the current cursor or a target element/text/point.",
                 Schema(new JsonObject
                 {
-                    ["delta_y"] = Prop("integer", "Vertical wheel notches: positive scrolls UP, negative scrolls DOWN."),
-                    ["delta_x"] = Prop("integer", "Horizontal wheel notches: positive RIGHT, negative LEFT."),
-                    ["element_id"] = Prop("integer", "Optional element ID to position cursor over before scrolling."),
+                    ["delta_y"] = Prop("integer", "Vertical wheel notches: positive scrolls UP (+5), negative scrolls DOWN (-5). Pixel values (>50) are auto-normalized to notches."),
+                    ["delta_x"] = Prop("integer", "Horizontal wheel notches: positive RIGHT (+5), negative LEFT (-5)."),
+                    ["element_id"] = Prop("integer", "Optional element ID to position cursor over."),
+                    ["element_name"] = Prop("string", "Optional UIA3 element name to scroll over."),
+                    ["text"] = Prop("string", "Optional OCR text to scroll over."),
+                    ["near_text"] = Prop("string", "Optional nearby label to disambiguate target."),
                     ["x"] = Prop("integer", "Optional screenshot X."),
                     ["y"] = Prop("integer", "Optional screenshot Y."),
-                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after scrolling.")
+                    ["normalized"] = Prop("boolean", "Interpret x/y as normalized 0..1000."),
+                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after scrolling."),
+                    ["include_image"] = Prop("boolean", "When see_after is true, include image (default true) or false for fast UIA3+OCR text-only check.")
                 })),
 
             Tool("desktop_type",
-                "Type Unicode text into the active control (or click an element/coordinate first). Automatically uses fast clipboard paste for longer text.",
+                "Type Unicode text into the active control (or click an element_id / element_name / target_text / (x,y) first). Uses chunked SendInput bursts + race-free async clipboard restore for long text.",
                 Schema(new JsonObject
                 {
                     ["text"] = Prop("string", "Exact text to type."),
                     ["element_id"] = Prop("integer", "Optional element ID to click and focus before typing."),
+                    ["element_name"] = Prop("string", "Optional UIA3 element name to click and focus before typing."),
+                    ["automation_id"] = Prop("string", "Optional UIA3 AutomationId to focus."),
+                    ["control_type"] = Prop("string", "Optional UIA3 ControlType filter (e.g. 'Edit')."),
+                    ["target_text"] = Prop("string", "Optional visible OCR label to click and focus before typing."),
+                    ["near_text"] = Prop("string", "Optional nearby label to disambiguate target control."),
                     ["x"] = Prop("integer", "Optional screenshot X to click before typing."),
                     ["y"] = Prop("integer", "Optional screenshot Y to click before typing."),
+                    ["normalized"] = Prop("boolean", "Interpret x/y as normalized 0..1000."),
                     ["clear_first"] = Prop("boolean", "Send Ctrl+A and Backspace before typing (default false)."),
                     ["press_enter"] = Prop("boolean", "Press Enter after typing (default false)."),
-                    ["use_clipboard"] = Prop("boolean", "Force clipboard paste (auto-enabled for longer strings; restores prior clipboard)."),
-                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after typing.")
+                    ["use_clipboard"] = Prop("boolean", "Force/disable clipboard paste (auto-disabled in terminals & remote sessions)."),
+                    ["direct_uia"] = Prop("boolean", "Optional: set value directly via UIA3 ValuePattern without keystrokes."),
+                    ["see_after"] = Prop("boolean", "Return an updated screenshot + UIA3/OCR immediately after typing."),
+                    ["include_image"] = Prop("boolean", "When see_after is true, include image (default true) or false for fast UIA3+OCR check.")
                 }, "text")),
 
             Tool("desktop_press_keys",
@@ -466,11 +504,12 @@ public static class McpStdioServer
                 Schema(new JsonObject
                 {
                     ["keys"] = Prop("string", "Key name or '+'-separated chord."),
-                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after pressing keys.")
+                    ["see_after"] = Prop("boolean", "Return an updated screenshot immediately after pressing keys."),
+                    ["include_image"] = Prop("boolean", "When see_after is true, include image (default true) or false for fast UIA3+OCR check.")
                 }, "keys")),
 
             Tool("desktop_run_actions",
-                "FASTEST WAY TO WORK: Execute a full multi-step sequence in ONE tool call and return a settled screenshot at the end. No need to read individual sub-tool schemas; use the step formats below directly.",
+                "SKYDIVE-SPEED BATCH ENGINE: Execute an entire multi-step workflow in ONE MCP call! Steps resolve element_name (live UIA3) and text (live native-res OCR + optional near_text) locally at ~50-150ms/step, and mid-batch failures automatically return completed steps + a live recovery capture.",
                 Schema(new JsonObject
                 {
                     ["steps"] = new JsonObject
@@ -479,22 +518,28 @@ public static class McpStdioServer
                         ["description"] = "Ordered step objects, each with 'action' + fields: " +
                             "'launch_app' {target, arguments?, move_to_framed_monitor?} | " +
                             "'windows' {window_action:'list'|'focus'|'maximize'|'minimize'|'move_to_framed_monitor', title?, process_name?, maximize?} | " +
-                            "'wait_for' {window_title?, process_name?, element_name?, timeout_ms?} | " +
-                            "'click' {element_id? OR x,y, button?, clicks?, modifiers?, label?} | " +
-                            "'type' {text, element_id? OR x,y?, clear_first?, press_enter?, use_clipboard?} | " +
+                            "'wait_for' {window_title?, process_name?, element_name?, text?, visual_change?, timeout_ms?} | " +
+                            "'click' {element_id? | element_name? | automation_id? | text? | (x,y), near_text?, control_type?, match_index?, normalized?, direct_uia?, button?, clicks?, modifiers?, label?} | " +
+                            "'type' {text, element_id? | element_name? | automation_id? | target_text? | (x,y)?, near_text?, clear_first?, press_enter?, use_clipboard?, direct_uia?} | " +
                             "'press_keys' {keys (e.g. 'Ctrl+L','Enter','Alt+F4')} | " +
-                            "'scroll' {delta_y?, delta_x?, element_id? OR x,y?} | " +
-                            "'move'/'drag' {element_id? OR x,y, drag?, to_element_id? OR to_x,to_y} | " +
+                            "'scroll' {delta_y? (wheel notches: -5 down, +5 up), delta_x?, element_id? | element_name? | text? | (x,y)?, near_text?} | " +
+                            "'move'/'drag' {element_id? | element_name? | text? | (x,y), near_text?, drag?, to_element_id? | to_element_name? | to_text? | (to_x,to_y), to_near_text?} | " +
+                            "'highlight' {element_id? | element_name? | text? | (x,y), near_text?, label?, duration_ms?} | " +
                             "'wait' {ms}.",
                         ["items"] = new JsonObject { ["type"] = "object" }
                     },
-                    ["screenshot_after"] = Prop("boolean", "Capture and return a fresh screenshot + UI tree after all steps finish (default true)."),
-                    ["wait_stable"] = Prop("boolean", "Wait dynamically until UI settles before taking screenshot_after (default true)."),
-                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability before screenshot_after.")
+                    ["screenshot_after"] = Prop("boolean", "Capture and return settled UIA3 + OCR (+ optional image) after all steps finish (default true)."),
+                    ["include_image"] = Prop("boolean", "When screenshot_after is true, attach image (default true) or set false for fast ~70ms UIA3+OCR text-only summary."),
+                    ["wait_stable"] = Prop("boolean", "Use DXGI dirty-rect visual settle before trailing capture (default true)."),
+                    ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability."),
+                    ["grid"] = Prop("boolean", "Optional grid override for the trailing screenshot."),
+                    ["annotate"] = Prop("boolean", "Optional SoM badge override for the trailing screenshot."),
+                    ["ocr"] = Prop("boolean", "Optional OCR override for the trailing capture."),
+                    ["full_resolution"] = Prop("boolean", "Optional full_resolution override for the trailing screenshot.")
                 }, "steps")),
 
             Tool("desktop_windows",
-                "List open desktop windows, or focus, maximize, minimize, or move a window into the framed monitor.",
+                "List open desktop windows (including monitor index & Admin/UIPI status), or focus, maximize, minimize, or move a window into the framed monitor.",
                 Schema(new JsonObject
                 {
                     ["action"] = PropEnum("Window operation (default list).", "list", "focus", "maximize", "minimize", "move_to_framed_monitor"),
@@ -524,12 +569,16 @@ public static class McpStdioServer
                 })),
 
             Tool("desktop_highlight",
-                "Draw a glowing callout box with a text label centered on a UI element or (x, y) coordinate on the framed monitor without clicking.",
+                "Draw a glowing callout box with a text label on a UI element, visible OCR text, or (x, y) coordinate on the framed monitor without clicking.",
                 Schema(new JsonObject
                 {
                     ["element_id"] = Prop("integer", "Element ID to highlight."),
-                    ["x"] = Prop("integer", "Center screenshot X if not using element_id."),
-                    ["y"] = Prop("integer", "Center screenshot Y if not using element_id."),
+                    ["element_name"] = Prop("string", "UIA3 element name to highlight."),
+                    ["text"] = Prop("string", "Visible OCR text to highlight."),
+                    ["near_text"] = Prop("string", "Optional nearby label to disambiguate repeated text/controls."),
+                    ["x"] = Prop("integer", "Center screenshot X if not using semantic/ID target."),
+                    ["y"] = Prop("integer", "Center screenshot Y."),
+                    ["normalized"] = Prop("boolean", "Interpret x/y as normalized 0..1000."),
                     ["width"] = Prop("integer", "Box width in screenshot pixels (default 120)."),
                     ["height"] = Prop("integer", "Box height in screenshot pixels (default 50)."),
                     ["label"] = Prop("string", "Text label displayed above the highlight box."),

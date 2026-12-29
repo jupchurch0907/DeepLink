@@ -5,10 +5,13 @@ using GeminiDesktop.Native;
 
 namespace GeminiDesktop.Automation;
 
-public sealed class UiAutomationService
+public sealed class UiAutomationService : IDisposable
 {
     private readonly MonitorManager _monitors;
+    private readonly NativeUia3Client _uia3 = new();
     private static readonly int CurrentPid = Environment.ProcessId;
+
+    public string BackendName => _uia3.IsAvailable ? "UIA3" : "UIA2";
 
     private static readonly HashSet<ControlType> InteractiveTypes = new()
     {
@@ -28,7 +31,6 @@ public sealed class UiAutomationService
         ControlType.DataItem
     };
 
-    // Leaf controls that rarely hold nested interactive controls — skip recursing into them for speed
     private static readonly HashSet<ControlType> LeafControlTypes = new()
     {
         ControlType.Button,
@@ -43,6 +45,18 @@ public sealed class UiAutomationService
         ControlType.Thumb
     };
 
+    private static readonly HashSet<string> KnownPopupClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "#32768",              // Classic Win32 context menu
+        "ComboLBox",           // Win32 combo dropdown
+        "DropDown",            // Legacy dropdown
+        "Popup",               // WPF/WinUI popup
+        "Xaml_WindowedPopupClass", // Win11 XAML flyouts & context menus
+        "NetUIHWND",           // Office ribbon/dropdown popups
+        "Chrome_WidgetWin_1",  // Chromium/Edge/Electron context menus & dropdowns (when untitled)
+        "MozillaDropShadowWindowClass"
+    };
+
     public UiAutomationService(MonitorManager monitors)
     {
         _monitors = monitors;
@@ -52,6 +66,7 @@ public sealed class UiAutomationService
     {
         var results = new List<WindowInfoDto>();
         IntPtr fg = Win32.GetForegroundWindow();
+        int zOrder = 0;
 
         Win32.EnumWindows((hWnd, lParam) =>
         {
@@ -59,13 +74,12 @@ public sealed class UiAutomationService
             if (Win32.IsWindowCloaked(hWnd)) return true;
 
             int exStyle = Win32.GetWindowLong(hWnd, Win32.GWL_EXSTYLE);
-            if ((exStyle & Win32.WS_EX_TOOLWINDOW) != 0) return true;
+            if ((exStyle & (Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_TRANSPARENT)) != 0) return true;
 
             string title = Win32.GetWindowTitle(hWnd);
             if (string.IsNullOrWhiteSpace(title)) return true;
 
             Win32.GetWindowThreadProcessId(hWnd, out uint pid);
-            if ((int)pid == CurrentPid) return true;
 
             if (!Win32.GetWindowRect(hWnd, out var rect)) return true;
             bool minimized = Win32.IsIconic(hWnd);
@@ -78,13 +92,7 @@ public sealed class UiAutomationService
             if (filterMonitorIndex.HasValue && !minimized && monIdx != filterMonitorIndex.Value)
                 return true;
 
-            string procName = string.Empty;
-            try
-            {
-                using var p = Process.GetProcessById((int)pid);
-                procName = p.ProcessName;
-            }
-            catch { }
+            var (procName, isElevated) = Win32.QueryProcessInfoFast(pid);
 
             results.Add(new WindowInfoDto
             {
@@ -96,15 +104,65 @@ public sealed class UiAutomationService
                 IsForeground = hWnd == fg,
                 IsMinimized = minimized,
                 IsMaximized = Win32.IsZoomed(hWnd),
+                IsElevated = isElevated,
                 X = rect.Left,
                 Y = rect.Top,
                 Width = rect.Width,
-                Height = rect.Height
+                Height = rect.Height,
+                ZOrder = zOrder++
             });
             return true;
         }, IntPtr.Zero);
 
         return results;
+    }
+
+    /// <summary>
+    /// Discovers top-most visible popup menus, combo dropdowns, Win11 XAML flyouts, and untitled
+    /// floating menus on the target monitor (which ListWindows skips due to WS_EX_TOOLWINDOW or empty title).
+    /// </summary>
+    private List<(IntPtr Handle, string ProcessName, Win32.RECT Rect)> FindVisiblePopupsOnMonitor(MonitorInfoDto monitor)
+    {
+        var popups = new List<(IntPtr, string, Win32.RECT)>();
+        IntPtr fg = Win32.GetForegroundWindow();
+        Win32.GetWindowThreadProcessId(fg, out uint fgPid);
+
+        Win32.EnumWindows((hWnd, _) =>
+        {
+            if (popups.Count >= 2) return false;
+            if (!Win32.IsWindowVisible(hWnd) || Win32.IsWindowCloaked(hWnd) || Win32.IsIconic(hWnd))
+                return true;
+
+            Win32.GetWindowThreadProcessId(hWnd, out uint pid);
+            int exStyle = Win32.GetWindowLong(hWnd, Win32.GWL_EXSTYLE);
+            if ((int)pid == CurrentPid && (exStyle & Win32.WS_EX_TRANSPARENT) != 0) return true;
+
+            if (!Win32.GetWindowRect(hWnd, out var rect)) return true;
+            if (rect.Width < 24 || rect.Height < 20) return true;
+
+            int monIdx = _monitors.FindMonitorIndexForRect(rect.Left, rect.Top, rect.Width, rect.Height);
+            if (monIdx != monitor.Index) return true;
+
+            string cls = Win32.GetWindowClassName(hWnd);
+            string title = Win32.GetWindowTitle(hWnd);
+            int style = Win32.GetWindowLong(hWnd, Win32.GWL_STYLE);
+
+            bool isKnownMenuClass = KnownPopupClasses.Contains(cls);
+            bool isOwnedPopup = pid == fgPid && string.IsNullOrWhiteSpace(title) &&
+                                (((style & Win32.WS_POPUP) != 0) || ((exStyle & Win32.WS_EX_TOPMOST) != 0));
+
+            if (isKnownMenuClass || isOwnedPopup)
+            {
+                // Ignore transparent 1px helper windows or full-monitor invisible overlays
+                if (rect.Width >= monitor.Width && rect.Height >= monitor.Height)
+                    return true;
+                var (procName, _) = Win32.QueryProcessInfoFast(pid);
+                popups.Add((hWnd, procName, rect));
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        return popups;
     }
 
     public WindowInfoDto? FindWindow(string? titleContains, string? processName, long? handle = null)
@@ -113,15 +171,29 @@ public sealed class UiAutomationService
         if (handle.HasValue && handle.Value != 0)
             return all.FirstOrDefault(w => w.Handle == handle.Value);
 
-        return all.FirstOrDefault(w =>
-        {
-            bool titleMatch = string.IsNullOrWhiteSpace(titleContains) ||
-                              w.Title.Contains(titleContains, StringComparison.OrdinalIgnoreCase);
-            bool procMatch = string.IsNullOrWhiteSpace(processName) ||
-                             w.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase) ||
-                             w.ProcessName.Contains(processName, StringComparison.OrdinalIgnoreCase);
-            return titleMatch && procMatch;
-        });
+        return all
+            .Where(w =>
+            {
+                bool titleMatch = string.IsNullOrWhiteSpace(titleContains) ||
+                                  w.Title.Contains(titleContains, StringComparison.OrdinalIgnoreCase);
+                bool procMatch = string.IsNullOrWhiteSpace(processName) ||
+                                 w.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase) ||
+                                 w.ProcessName.Contains(processName, StringComparison.OrdinalIgnoreCase);
+                return titleMatch && procMatch;
+            })
+            .OrderBy(w => w.IsMinimized ? 1 : 0)
+            .ThenByDescending(w => !string.IsNullOrWhiteSpace(processName) && w.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(w => w.IsForeground)
+            .ThenBy(w => w.ZOrder)
+            .FirstOrDefault();
+    }
+
+    public int? GetWindowMonitorIndex(long handle)
+    {
+        var hWnd = new IntPtr(handle);
+        if (hWnd == IntPtr.Zero || Win32.IsIconic(hWnd)) return null;
+        if (!Win32.GetWindowRect(hWnd, out var rect) || rect.Width < 20 || rect.Height < 20) return null;
+        return _monitors.FindMonitorIndexForRect(rect.Left, rect.Top, rect.Width, rect.Height);
     }
 
     public bool FocusWindow(long handle)
@@ -161,21 +233,31 @@ public sealed class UiAutomationService
         int x = monitor.WorkX + Math.Max(0, (monitor.WorkWidth - w) / 2);
         int y = monitor.WorkY + Math.Max(0, (monitor.WorkHeight - h) / 2);
 
+        // Apply twice if DPI changes across monitors so PerMonitorV2 windows settle to exact target dimensions
+        Win32.SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, Win32.SWP_NOZORDER | Win32.SWP_SHOWWINDOW);
         Win32.SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, Win32.SWP_NOZORDER | Win32.SWP_SHOWWINDOW);
         Win32.ForceForegroundWindow(hWnd);
 
         if (maximize)
         {
-            Thread.Sleep(40);
+            Thread.Sleep(25);
             Win32.ShowWindow(hWnd, Win32.SW_SHOWMAXIMIZED);
         }
         return true;
     }
 
+    public bool TryDirectInvoke(int screenX, int screenY, out string patternUsed) =>
+        _uia3.TryDirectInvokeAtPoint(screenX, screenY, out patternUsed);
+
+    public bool TryDirectSetValue(int screenX, int screenY, string value) =>
+        _uia3.TryDirectSetValueAtPoint(screenX, screenY, value);
+
     /// <summary>
-    /// Fast batched UIA collection using Windows CacheRequest (TreeScope.Element | TreeScope.Children)
-    /// and breadth-first traversal so every visible child's properties are fetched in a single COM IPC call.
-    /// Typically completes in 40–180ms even on dense Chromium/Electron windows.
+    /// High-speed UIA3 collection with:
+    /// - Popup/context-menu/dropdown discovery FIRST (so open menus take priority & occlude behind them)
+    /// - True Win32 Z-order occlusion filtering (never returns ghost elements behind foreground windows)
+    /// - Single-IPC FindAllBuildCache on native Windows apps (~15-40ms)
+    /// - Rich control state metadata (HasFocus, ToggleState, IsSelected, ExpandState, IsReadOnly, ClickablePoint)
     /// </summary>
     public List<UiElementInfo> CollectInteractiveElements(
         MonitorInfoDto monitor,
@@ -186,19 +268,23 @@ public sealed class UiAutomationService
         double scaleX,
         double scaleY,
         List<WindowInfoDto>? prelistedMonitorWindows = null,
-        int maxElements = 75,
-        int timeoutMs = 600)
+        int maxElements = 80,
+        int timeoutMs = 420,
+        bool shallowOnly = false)
     {
         var result = new List<UiElementInfo>(maxElements);
         var sw = Stopwatch.StartNew();
 
+        // Keep true Z-order (EnumWindows returns top-to-bottom), foreground first if present
         var windowsOnMonitor = (prelistedMonitorWindows ?? ListWindows(monitor.Index))
             .Where(w => !w.IsMinimized)
             .OrderByDescending(w => w.IsForeground)
+            .ThenBy(w => w.ZOrder)
             .Take(2)
             .ToList();
 
         var seenCenters = new HashSet<(int, int)>();
+        var occluderRects = new List<Win32.RECT>();
         int nextId = 1;
 
         int clipLeft = monitor.X + cropMonitorX;
@@ -206,55 +292,151 @@ public sealed class UiAutomationService
         int clipRight = clipLeft + cropW;
         int clipBottom = clipTop + cropH;
 
-        var cacheReq = BuildCacheRequest();
+        // 1. Inspect top-most visible popup menus / combo dropdowns / XAML flyouts first!
+        var popups = FindVisiblePopupsOnMonitor(monitor);
+        foreach (var (popupHwnd, popupProc, popupRect) in popups)
+        {
+            if (sw.ElapsedMilliseconds > timeoutMs || result.Count >= maxElements)
+                break;
 
+            if (_uia3.IsAvailable)
+            {
+                _uia3.CollectForWindow(
+                    popupHwnd, popupProc, isPopupWindow: true, sw, timeoutMs, maxElements,
+                    shallowOnly: false, clipLeft, clipTop, clipRight, clipBottom,
+                    scaleX, scaleY, occluderRects, seenCenters, result, ref nextId);
+            }
+            else
+            {
+                CollectManagedFallback(
+                    popupHwnd, sw, timeoutMs, maxElements, clipLeft, clipTop, clipRight, clipBottom,
+                    scaleX, scaleY, occluderRects, seenCenters, result, ref nextId);
+            }
+
+            occluderRects.Add(popupRect);
+        }
+
+        // 2. Inspect visible top-level windows in Z-order, adding each window's rect to occluderRects afterward
         foreach (var win in windowsOnMonitor)
         {
             if (sw.ElapsedMilliseconds > timeoutMs || result.Count >= maxElements)
                 break;
 
-            try
+            // Skip elevated admin windows if DeepLink is non-elevated (avoids wasted RPC timeout)
+            if (win.IsElevated && !Win32.CurrentProcessIsElevated)
             {
-                var root = AutomationElement.FromHandle(new IntPtr(win.Handle));
-                if (root == null) continue;
+                occluderRects.Add(new Win32.RECT { Left = win.X, Top = win.Y, Right = win.X + win.Width, Bottom = win.Y + win.Height });
+                continue;
+            }
 
-                WalkBreadthFirstCached(
-                    root, cacheReq, sw, timeoutMs, maxElements,
-                    clipLeft, clipTop, clipRight, clipBottom,
-                    scaleX, scaleY, seenCenters, result, ref nextId);
-            }
-            catch
+            var hwnd = new IntPtr(win.Handle);
+            if (_uia3.IsAvailable)
             {
-                // Window closed or elevated (UIPI) — gracefully skip; Gemini still sees the screenshot
+                _uia3.CollectForWindow(
+                    hwnd, win.ProcessName, isPopupWindow: false, sw, timeoutMs, maxElements,
+                    shallowOnly, clipLeft, clipTop, clipRight, clipBottom,
+                    scaleX, scaleY, occluderRects, seenCenters, result, ref nextId);
             }
+            else
+            {
+                CollectManagedFallback(
+                    hwnd, sw, timeoutMs, maxElements, clipLeft, clipTop, clipRight, clipBottom,
+                    scaleX, scaleY, occluderRects, seenCenters, result, ref nextId);
+            }
+
+            // Record this window as an occluder so lower Z-order windows never emit ghost badges behind it
+            // Inset slightly by 6px to ignore invisible DWM drop-shadow borders
+            occluderRects.Add(new Win32.RECT
+            {
+                Left = win.X + 6,
+                Top = win.Y + 2,
+                Right = win.X + win.Width - 6,
+                Bottom = win.Y + win.Height - 6
+            });
         }
 
         return result;
     }
 
-    private static CacheRequest BuildCacheRequest()
+    /// <summary>
+    /// Searches a list of UI elements by name, automationId, and optional controlType,
+    /// ranked by exactness so semantic batch clicks hit the right control every time.
+    /// </summary>
+    public static List<UiElementInfo> FindMatchingElements(
+        IReadOnlyList<UiElementInfo> elements,
+        string? elementName,
+        string? automationId = null,
+        string? controlType = null,
+        (int ScreenX, int ScreenY)? nearScreenPoint = null)
     {
-        var req = new CacheRequest
+        var scored = new List<(UiElementInfo El, int Score)>();
+
+        foreach (var el in elements)
         {
-            TreeScope = TreeScope.Element | TreeScope.Children,
-            AutomationElementMode = AutomationElementMode.Full,
-            TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
-        };
-        req.Add(AutomationElement.IsOffscreenProperty);
-        req.Add(AutomationElement.IsEnabledProperty);
-        req.Add(AutomationElement.BoundingRectangleProperty);
-        req.Add(AutomationElement.ControlTypeProperty);
-        req.Add(AutomationElement.NameProperty);
-        req.Add(AutomationElement.AutomationIdProperty);
-        req.Add(AutomationElement.IsPasswordProperty);
-        req.Add(ValuePattern.Pattern);
-        req.Add(ValuePattern.ValueProperty);
-        return req;
+            if (!string.IsNullOrWhiteSpace(controlType) &&
+                !el.ControlType.Equals(controlType, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            int score = 0;
+
+            if (!string.IsNullOrWhiteSpace(automationId))
+            {
+                if (string.Equals(el.AutomationId, automationId, StringComparison.OrdinalIgnoreCase))
+                    score += 200;
+                else if (el.AutomationId != null && el.AutomationId.Contains(automationId, StringComparison.OrdinalIgnoreCase))
+                    score += 110;
+                else
+                    continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(elementName))
+            {
+                string q = elementName.Trim();
+                if (el.Name.Equals(q, StringComparison.OrdinalIgnoreCase))
+                    score += 160;
+                else if (el.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+                    score += 110;
+                else if (el.Name.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    score += 80;
+                else if (el.Value != null && el.Value.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    score += 65;
+                else if (el.AutomationId != null && el.AutomationId.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    score += 55;
+                else
+                    continue;
+            }
+
+            if (score > 0 || (!string.IsNullOrWhiteSpace(controlType) && string.IsNullOrWhiteSpace(elementName) && string.IsNullOrWhiteSpace(automationId)))
+            {
+                scored.Add((el, score));
+            }
+        }
+
+        if (nearScreenPoint.HasValue && scored.Count > 0)
+        {
+            var anchor = nearScreenPoint.Value;
+            int bestScore = scored.Max(x => x.Score);
+            int minKeep = bestScore >= 140 ? 90 : 0;
+            return scored
+                .Where(x => x.Score >= minKeep)
+                .OrderBy(x => NativeOcrService.RowWeightedDistance(x.El.CenterScreenX, x.El.CenterScreenY, anchor.ScreenX, anchor.ScreenY))
+                .ThenByDescending(x => x.Score)
+                .Select(x => x.El)
+                .ToList();
+        }
+
+        return scored
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.El.ScreenY)
+            .ThenBy(x => x.El.ScreenX)
+            .Select(x => x.El)
+            .ToList();
     }
 
-    private static void WalkBreadthFirstCached(
-        AutomationElement root,
-        CacheRequest cacheReq,
+    private static void CollectManagedFallback(
+        IntPtr hwnd,
         Stopwatch sw,
         int timeoutMs,
         int maxElements,
@@ -264,141 +446,134 @@ public sealed class UiAutomationService
         int clipBottom,
         double scaleX,
         double scaleY,
+        IReadOnlyList<Win32.RECT> occluderRects,
         HashSet<(int, int)> seenCenters,
         List<UiElementInfo> output,
         ref int nextId)
     {
-        var queue = new Queue<(AutomationElement Node, int Depth)>();
-        queue.Enqueue((root, 0));
-
-        const int maxDepth = 10;
-        const int maxContainersVisited = 140;
-        int containersVisited = 0;
-
-        while (queue.Count > 0 &&
-               output.Count < maxElements &&
-               containersVisited < maxContainersVisited &&
-               sw.ElapsedMilliseconds <= timeoutMs)
+        try
         {
-            var (node, depth) = queue.Dequeue();
-            containersVisited++;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return;
 
-            AutomationElement cachedParent;
-            try
+            var req = new CacheRequest
             {
-                cachedParent = node.GetUpdatedCache(cacheReq);
-            }
-            catch
-            {
-                continue;
-            }
+                TreeScope = TreeScope.Element | TreeScope.Children,
+                AutomationElementMode = AutomationElementMode.Full,
+                TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
+            };
+            req.Add(AutomationElement.IsOffscreenProperty);
+            req.Add(AutomationElement.IsEnabledProperty);
+            req.Add(AutomationElement.BoundingRectangleProperty);
+            req.Add(AutomationElement.ControlTypeProperty);
+            req.Add(AutomationElement.NameProperty);
+            req.Add(AutomationElement.AutomationIdProperty);
+            req.Add(AutomationElement.IsPasswordProperty);
+            req.Add(AutomationElement.HasKeyboardFocusProperty);
+            req.Add(ValuePattern.Pattern);
+            req.Add(ValuePattern.ValueProperty);
 
-            AutomationElementCollection children;
-            try
-            {
-                children = cachedParent.CachedChildren;
-            }
-            catch
-            {
-                continue;
-            }
+            var queue = new Queue<(AutomationElement Node, int Depth)>();
+            queue.Enqueue((root, 0));
+            int visited = 0;
 
-            int childCount = Math.Min(children.Count, 80);
-            for (int i = 0; i < childCount && output.Count < maxElements && sw.ElapsedMilliseconds <= timeoutMs; i++)
+            while (queue.Count > 0 && output.Count < maxElements && visited < 120 && sw.ElapsedMilliseconds <= timeoutMs)
             {
-                AutomationElement child;
-                try { child = children[i]; } catch { continue; }
-
+                var (node, depth) = queue.Dequeue();
+                visited++;
+                AutomationElement cachedParent;
+                AutomationElementCollection children;
                 try
                 {
-                    var cur = child.Cached;
-                    if (cur.IsOffscreen || !cur.IsEnabled)
-                        continue;
+                    cachedParent = node.GetUpdatedCache(req);
+                    children = cachedParent.CachedChildren;
+                }
+                catch { continue; }
 
-                    var rect = cur.BoundingRectangle;
-                    if (rect.IsEmpty || double.IsInfinity(rect.X) || double.IsInfinity(rect.Y) || rect.Width < 4 || rect.Height < 4)
-                        continue;
+                int childCount = Math.Min(children.Count, 80);
+                for (int i = 0; i < childCount && output.Count < maxElements && sw.ElapsedMilliseconds <= timeoutMs; i++)
+                {
+                    AutomationElement child;
+                    try { child = children[i]; } catch { continue; }
 
-                    int left = (int)Math.Round(rect.Left);
-                    int top = (int)Math.Round(rect.Top);
-                    int right = (int)Math.Round(rect.Right);
-                    int bottom = (int)Math.Round(rect.Bottom);
-
-                    if (right <= clipLeft || left >= clipRight || bottom <= clipTop || top >= clipBottom)
-                        continue;
-
-                    var ct = cur.ControlType;
-                    bool isInteractive = InteractiveTypes.Contains(ct);
-
-                    if (isInteractive && rect.Width < (clipRight - clipLeft) * 0.96)
+                    try
                     {
-                        int clampedL = Math.Clamp(left, clipLeft, clipRight - 1);
-                        int clampedT = Math.Clamp(top, clipTop, clipBottom - 1);
-                        int clampedR = Math.Clamp(right, clipLeft + 1, clipRight);
-                        int clampedB = Math.Clamp(bottom, clipTop + 1, clipBottom);
+                        var cur = child.Cached;
+                        if (cur.IsOffscreen || !cur.IsEnabled) continue;
+                        var rect = cur.BoundingRectangle;
+                        if (rect.IsEmpty || double.IsInfinity(rect.X) || rect.Width < 6 || rect.Height < 6) continue;
 
-                        int w = clampedR - clampedL;
-                        int h = clampedB - clampedT;
+                        int left = (int)Math.Round(rect.Left);
+                        int top = (int)Math.Round(rect.Top);
+                        int right = (int)Math.Round(rect.Right);
+                        int bottom = (int)Math.Round(rect.Bottom);
+                        if (right <= clipLeft || left >= clipRight || bottom <= clipTop || top >= clipBottom) continue;
 
-                        if (w >= 6 && h >= 6)
+                        var ct = cur.ControlType;
+                        bool isFullPane = rect.Width >= (clipRight - clipLeft) * 0.96 && rect.Height >= (clipBottom - clipTop) * 0.96;
+
+                        if (InteractiveTypes.Contains(ct) && (!isFullPane || ct == ControlType.Edit || ct == ControlType.Document))
                         {
-                            int cx = clampedL + w / 2;
-                            int cy = clampedT + h / 2;
-                            var bucket = (cx / 10, cy / 10);
+                            int cl = Math.Clamp(left, clipLeft, clipRight - 1);
+                            int ctTop = Math.Clamp(top, clipTop, clipBottom - 1);
+                            int cr = Math.Clamp(right, clipLeft + 1, clipRight);
+                            int cb = Math.Clamp(bottom, clipTop + 1, clipBottom);
+                            int w = cr - cl, h = cb - ctTop;
+                            int cx = cl + w / 2, cy = ctTop + h / 2;
 
-                            string name = (cur.Name ?? string.Empty).Trim();
-                            string? autoId = string.IsNullOrWhiteSpace(cur.AutomationId) ? null : cur.AutomationId.Trim();
-                            string? val = TryGetCachedValue(child, cur.IsPassword);
-
-                            bool worthKeeping = !string.IsNullOrEmpty(name) ||
-                                                !string.IsNullOrEmpty(val) ||
-                                                ct == ControlType.Edit ||
-                                                ct == ControlType.Document ||
-                                                ct == ControlType.ComboBox ||
-                                                ct == ControlType.CheckBox ||
-                                                ct == ControlType.Slider;
-
-                            if (worthKeeping && seenCenters.Add(bucket))
+                            bool occluded = false;
+                            for (int o = 0; o < occluderRects.Count; o++)
                             {
-                                int imgX = (int)Math.Round((clampedL - clipLeft) / scaleX);
-                                int imgY = (int)Math.Round((clampedT - clipTop) / scaleY);
-                                int imgW = Math.Max(1, (int)Math.Round(w / scaleX));
-                                int imgH = Math.Max(1, (int)Math.Round(h / scaleY));
+                                var r = occluderRects[o];
+                                if (cx >= r.Left && cx < r.Right && cy >= r.Top && cy < r.Bottom) { occluded = true; break; }
+                            }
 
-                                output.Add(new UiElementInfo
+                            if (!occluded && w >= 6 && h >= 6)
+                            {
+                                string name = (cur.Name ?? string.Empty).Trim();
+                                string? autoId = string.IsNullOrWhiteSpace(cur.AutomationId) ? null : cur.AutomationId.Trim();
+                                string? val = TryGetCachedValue(child, cur.IsPassword);
+                                if ((!string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(val) || ct == ControlType.Edit || ct == ControlType.Document) &&
+                                    seenCenters.Add((cx / 6, cy / 6)))
                                 {
-                                    Id = nextId++,
-                                    ControlType = CleanControlTypeName(ct),
-                                    Name = name.Length > 70 ? name[..70] + "…" : name,
-                                    Value = val != null && val.Length > 80 ? val[..80] + "…" : val,
-                                    AutomationId = autoId,
-                                    ImageX = imgX,
-                                    ImageY = imgY,
-                                    ImageW = imgW,
-                                    ImageH = imgH,
-                                    CenterImageX = imgX + imgW / 2,
-                                    CenterImageY = imgY + imgH / 2,
-                                    ScreenX = clampedL,
-                                    ScreenY = clampedT,
-                                    ScreenW = w,
-                                    ScreenH = h
-                                });
+                                    int imgX = (int)Math.Round((cl - clipLeft) / scaleX);
+                                    int imgY = (int)Math.Round((ctTop - clipTop) / scaleY);
+                                    int imgW = Math.Max(1, (int)Math.Round(w / scaleX));
+                                    int imgH = Math.Max(1, (int)Math.Round(h / scaleY));
+                                    output.Add(new UiElementInfo
+                                    {
+                                        Id = nextId++,
+                                        ControlType = CleanControlTypeName(ct),
+                                        Name = name.Length > 80 ? name[..80] + "…" : name,
+                                        Value = val != null && val.Length > 80 ? val[..80] + "…" : val,
+                                        AutomationId = autoId,
+                                        Source = "uia",
+                                        HasFocus = cur.HasKeyboardFocus,
+                                        ImageX = imgX,
+                                        ImageY = imgY,
+                                        ImageW = imgW,
+                                        ImageH = imgH,
+                                        CenterImageX = imgX + imgW / 2,
+                                        CenterImageY = imgY + imgH / 2,
+                                        ScreenX = cl,
+                                        ScreenY = ctTop,
+                                        ScreenW = w,
+                                        ScreenH = h,
+                                        ClickScreenX = cx,
+                                        ClickScreenY = cy
+                                    });
+                                }
                             }
                         }
-                    }
 
-                    // Only recurse into non-leaf container controls
-                    if (depth + 1 < maxDepth && !LeafControlTypes.Contains(ct))
-                    {
-                        queue.Enqueue((child, depth + 1));
+                        if (depth + 1 < 10 && !LeafControlTypes.Contains(ct))
+                            queue.Enqueue((child, depth + 1));
                     }
-                }
-                catch
-                {
-                    // Element vanished or property unavailable
+                    catch { }
                 }
             }
         }
+        catch { }
     }
 
     private static string? TryGetCachedValue(AutomationElement node, bool isPassword)
@@ -421,5 +596,10 @@ public sealed class UiAutomationService
         string name = ct.ProgrammaticName ?? "Control";
         int dot = name.LastIndexOf('.');
         return dot >= 0 ? name[(dot + 1)..] : name;
+    }
+
+    public void Dispose()
+    {
+        _uia3.Dispose();
     }
 }

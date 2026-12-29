@@ -5,15 +5,39 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using GeminiDesktop.Models;
+using GeminiDesktop.Native;
 
 namespace GeminiDesktop.Automation;
 
-public sealed class ScreenCaptureService
+public sealed class SettleBaseline
+{
+    public byte[]? ThumbRgb { get; init; }
+    public bool DxgiActive { get; init; }
+}
+
+public sealed class ScreenCaptureService : IDisposable
 {
     private readonly UiAutomationService _uia;
+    private readonly DxgiDesktopDuplicator _dxgi = new();
+    private readonly NativeOcrService _ocr = new();
     private readonly string _captureDir;
     private static readonly ImageCodecInfo? JpegCodec = ImageCodecInfo.GetImageEncoders()
         .FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
+
+    public bool NativeOcrAvailable => _ocr.IsAvailable;
+
+    private static readonly HashSet<string> AutoGridProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msedge", "chrome", "vivaldi", "firefox", "brave", "opera", "arc", "chromium",
+        "sra-con", "mstsc", "vncviewer", "tvnviewer", "anydesk", "teamviewer",
+        "vmware", "virtualboxvm", "vmconnect", "wfica32", "cdviewer", "rdpclip"
+    };
+
+    private static readonly HashSet<string> RemoteCanvasProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sra-con", "mstsc", "vncviewer", "tvnviewer", "anydesk", "teamviewer",
+        "vmware", "virtualboxvm", "vmconnect", "wfica32", "cdviewer", "rdpclip"
+    };
 
     public ScreenCaptureService(UiAutomationService uia)
     {
@@ -25,11 +49,17 @@ public sealed class ScreenCaptureService
         Directory.CreateDirectory(_captureDir);
     }
 
+    public static bool IsRemoteCanvasProcess(string? procName) =>
+        !string.IsNullOrWhiteSpace(procName) && RemoteCanvasProcesses.Contains(procName);
+
+    public static bool IsBrowserOrCanvasProcess(string? procName) =>
+        !string.IsNullOrWhiteSpace(procName) && AutoGridProcesses.Contains(procName);
+
     /// <summary>
-    /// Fast zero-image UI tree snapshot (typically 40–150ms) so DeepLink can verify UI state,
+    /// Fast zero-image UI tree snapshot (typically 15-80ms with UIA3) so DeepLink can verify UI state,
     /// read fields, or locate element_ids without sending a screenshot over the wire.
     /// </summary>
-    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280)
+    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Turbo)
     {
         int targetW = monitor.Width > targetWidth ? targetWidth : monitor.Width;
         double ratio = (double)targetW / monitor.Width;
@@ -37,10 +67,13 @@ public sealed class ScreenCaptureService
         double scaleX = (double)monitor.Width / targetW;
         double scaleY = (double)monitor.Height / targetH;
 
+        var sw = Stopwatch.StartNew();
         var windows = _uia.ListWindows(monitor.Index);
         var fgWin = windows.FirstOrDefault(w => w.IsForeground);
         var elements = _uia.CollectInteractiveElements(
-            monitor, 0, 0, monitor.Width, monitor.Height, scaleX, scaleY, windows);
+            monitor, 0, 0, monitor.Width, monitor.Height, scaleX, scaleY, windows,
+            timeoutMs: profile == SpeedProfile.Hyper ? 260 : 420);
+        sw.Stop();
 
         return new ScreenCaptureResult
         {
@@ -51,6 +84,11 @@ public sealed class ScreenCaptureService
             ScaleY = scaleY,
             CropOffsetMonitorX = 0,
             CropOffsetMonitorY = 0,
+            CropPhysicalWidth = monitor.Width,
+            CropPhysicalHeight = monitor.Height,
+            UiaBackend = _uia.BackendName,
+            UiaMs = sw.ElapsedMilliseconds,
+            ElevatedForegroundWarning = BuildElevatedWarning(fgWin),
             Elements = elements,
             Windows = windows,
             ForegroundWindow = fgWin
@@ -58,40 +96,73 @@ public sealed class ScreenCaptureService
     }
 
     /// <summary>
-    /// Captures ALL connected monitors simultaneously in parallel and composites them into a crisp,
-    /// distortion-free labeled grid (2x2 for 3-4 monitors, 2x1 for 2 monitors) so Gemini can see
-    /// every screen at once when the user didn't specify a monitor.
+    /// Runs native Windows OCR directly on the current monitor frame at native 1:1 resolution
+    /// (up to 2560px width, zero JPEG encode). Ideal for semantic text clicks and wait_for(text)
+    /// across native apps, hybrid/WebView/Rust/Electron UIs, browsers, RDP, BeyondTrust, and VMs.
+    /// </summary>
+    public async Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(
+        MonitorInfoDto monitor,
+        CancellationToken ct,
+        int maxWidth = 2560)
+    {
+        if (!_ocr.IsAvailable)
+            return (new List<OcrLineInfo>(), 0, "None");
+
+        var sw = Stopwatch.StartNew();
+        using var raw = GrabCropBitmap(monitor, 0, 0, monitor.Width, monitor.Height, out string backend);
+
+        int ocrW = raw.Width > maxWidth ? maxWidth : raw.Width;
+        int ocrH = ocrW == raw.Width ? raw.Height : Math.Max(1, (int)Math.Round(raw.Height * ((double)ocrW / raw.Width)));
+        double ocrToPhysX = (double)monitor.Width / ocrW;
+        double ocrToPhysY = (double)monitor.Height / ocrH;
+
+        int refImgW = monitor.Width > 1280 ? 1280 : monitor.Width;
+        int refImgH = refImgW == monitor.Width ? monitor.Height : Math.Max(1, (int)Math.Round(monitor.Height * ((double)refImgW / monitor.Width)));
+        double imgScaleX = (double)monitor.Width / refImgW;
+        double imgScaleY = (double)monitor.Height / refImgH;
+
+        Bitmap ocrBmp = (ocrW == raw.Width && ocrH == raw.Height) ? raw : ResizeCrisp(raw, ocrW, ocrH);
+        try
+        {
+            var lines = await _ocr.RecognizeAsync(ocrBmp, monitor, 0, 0, ocrToPhysX, ocrToPhysY, imgScaleX, imgScaleY, ct);
+            sw.Stop();
+            return (lines, sw.ElapsedMilliseconds, backend);
+        }
+        finally
+        {
+            if (!ReferenceEquals(ocrBmp, raw))
+                ocrBmp.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Captures ALL connected monitors simultaneously in parallel using DXGI (with GDI fallback)
+    /// and composites them into a crisp labeled grid.
     /// </summary>
     public (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(
         List<MonitorInfoDto> monitors,
-        bool turboMode = false)
+        SpeedProfile profile = SpeedProfile.Turbo)
     {
         int count = monitors.Count;
         int cols = count == 1 ? 1 : 2;
         int rows = (int)Math.Ceiling(count / (double)cols);
 
-        int tileW = count == 1 ? (turboMode ? 1024 : 1280) : (turboMode ? 720 : 840);
+        int tileW = count == 1 ? 1280 : 840;
         int headerH = 30;
         int pad = 12;
 
-        // Compute max aspect height across monitors for clean uniform grid cells
         int tileH = monitors.Max(m => Math.Max(200, (int)Math.Round(tileW * ((double)m.Height / Math.Max(1, m.Width)))));
         int cellH = tileH + headerH;
 
         int canvasW = cols * tileW + (cols + 1) * pad;
         int canvasH = rows * cellH + (rows + 1) * pad;
 
-        // Grab all monitors + open windows concurrently
         var windowsTask = Task.Run(() => _uia.ListWindows());
         var tileTasks = monitors.Select(m => Task.Run(() =>
         {
             int h = Math.Max(1, (int)Math.Round(tileW * ((double)m.Height / Math.Max(1, m.Width))));
-            using var raw = new Bitmap(m.Width, m.Height, PixelFormat.Format24bppRgb);
-            using (var g = Graphics.FromImage(raw))
-            {
-                g.CopyFromScreen(m.X, m.Y, 0, 0, new Size(m.Width, m.Height), CopyPixelOperation.SourceCopy);
-            }
-            return ResizeFastCrisp(raw, tileW, h, turboMode);
+            using var raw = GrabCropBitmap(m, 0, 0, m.Width, m.Height, out _);
+            return ResizeCrisp(raw, tileW, h);
         })).ToArray();
 
         Task.WaitAll(tileTasks);
@@ -124,7 +195,6 @@ public sealed class ScreenCaptureService
                 int x = pad + col * (tileW + pad);
                 int y = pad + row * (cellH + pad);
 
-                // Header bar
                 var hdrRect = new Rectangle(x, y, tileW, headerH);
                 g.FillRectangle(mon.IsSelected ? activeHeaderBg : headerBg, hdrRect);
 
@@ -134,14 +204,10 @@ public sealed class ScreenCaptureService
                 var badgeSize = g.MeasureString(badge, titleFont);
                 g.DrawString(detail, subFont, titleBrush, x + 10 + badgeSize.Width, y + 7);
 
-                // Monitor image
                 g.DrawImage(tile, x, y + headerH, tileW, tile.Height);
-
-                // Frame around cell
                 g.DrawRectangle(mon.IsSelected ? activeBorderPen : borderPen, x, y, tileW, headerH + tile.Height);
             }
 
-            // If odd monitor count > 1 (e.g., 3 monitors in 2x2 grid), render a sleek DeepLink Map card in the empty bottom-right slot
             if (count > 1 && count % cols != 0)
             {
                 int col = count % cols;
@@ -165,62 +231,77 @@ public sealed class ScreenCaptureService
                     ly += 26;
                 }
 
-                g.DrawString("Call desktop_see_screen(monitor_index=N) to focus & interact with a specific monitor.",
+                g.DrawString("Call desktop_see_screen(monitor_index=N) or pass window_title/process_name to focus.",
                     subFont, mutedBrush, x + 22, ly + 18);
             }
         }
 
-        byte[] jpegBytes = EncodeJpeg(canvas, turboMode ? 72L : 78L);
+        byte[] jpegBytes = EncodeJpeg(canvas, profile == SpeedProfile.Balanced ? 80L : 78L);
         string savedPath = Path.Combine(_captureDir, "all_monitors.jpg");
-        try { File.WriteAllBytes(savedPath, jpegBytes); } catch { }
+        SaveBytesFireAndForget(savedPath, jpegBytes);
 
         return (Convert.ToBase64String(jpegBytes), savedPath, canvasW, canvasH, allWindows);
     }
 
-    private static readonly HashSet<string> AutoGridProcesses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "msedge", "chrome", "vivaldi", "firefox", "brave", "opera", "arc", "chromium",
-        "sra-con", "mstsc", "vncviewer", "tvnviewer", "anydesk", "teamviewer",
-        "vmware", "virtualboxvm", "vmconnect", "wfica32", "cdviewer", "rdpclip"
-    };
-
     /// <summary>
-    /// Parallelizes GDI screen grab + downscale alongside cached Windows UI Automation tree collection
-    /// so both complete concurrently in ~70-150ms. Automatically overlays a clean 100px coordinate
-    /// ruler grid on browsers, remote viewers, or sparse-UIA screens unless explicitly disabled.
+    /// High-speed 3-way parallel capture: DXGI GPU frame grab + native UIA3 + native-resolution
+    /// Windows OCR (all overlapping concurrently with the 1280px resize!).
+    /// - Runs OCR on native 1:1 pixels (up to 2560px) so small & dark-mode UI text stays crisp.
+    /// - Runs parallel OCR by default whenever enableAutoOcr is ON (even on hybrid/custom/WebView apps
+    ///   and elevated modals), eliminating unnecessary image-read round-trips.
+    /// - Supports includeImage: false for ultra-fast ~65ms UIA3+OCR snapshots with zero image encode.
     /// </summary>
-    public ScreenCaptureResult CaptureMonitor(
+    public async Task<ScreenCaptureResult> CaptureMonitorAsync(
         MonitorInfoDto monitor,
-        bool annotate = true,
+        bool? annotate = null,
         bool includeUiTree = true,
+        bool includeImage = true,
         bool fullResolution = false,
-        bool turboMode = false,
+        SpeedProfile profile = SpeedProfile.Turbo,
         bool? showGrid = null,
+        bool? runOcr = null,
+        bool enableAutoOcr = true,
         int? regionX = null,
         int? regionY = null,
         int? regionW = null,
         int? regionH = null,
-        int? previousImageWidth = null,
-        int? previousImageHeight = null)
+        ScreenCaptureResult? previousImageCapture = null,
+        (int ScreenX, int ScreenY)? lastClickMarker = null,
+        CancellationToken ct = default)
     {
         int cropMonX = 0;
         int cropMonY = 0;
         int cropW = monitor.Width;
         int cropH = monitor.Height;
+        bool isRegionCrop = false;
 
         if (regionX.HasValue && regionY.HasValue && regionW.HasValue && regionH.HasValue &&
             regionW.Value > 20 && regionH.Value > 20)
         {
-            double prevScaleX = previousImageWidth is > 0 ? (double)monitor.Width / previousImageWidth.Value : 1.0;
-            double prevScaleY = previousImageHeight is > 0 ? (double)monitor.Height / previousImageHeight.Value : 1.0;
-
-            cropMonX = Math.Clamp((int)Math.Round(regionX.Value * prevScaleX), 0, monitor.Width - 20);
-            cropMonY = Math.Clamp((int)Math.Round(regionY.Value * prevScaleY), 0, monitor.Height - 20);
-            cropW = Math.Clamp((int)Math.Round(regionW.Value * prevScaleX), 20, monitor.Width - cropMonX);
-            cropH = Math.Clamp((int)Math.Round(regionH.Value * prevScaleY), 20, monitor.Height - cropMonY);
+            isRegionCrop = true;
+            if (previousImageCapture != null && previousImageCapture.Monitor.Index == monitor.Index)
+            {
+                // Properly compose nested crops onto previousImageCapture's physical offset & scale
+                cropMonX = Math.Clamp(
+                    previousImageCapture.CropOffsetMonitorX + (int)Math.Round(regionX.Value * previousImageCapture.ScaleX),
+                    0, monitor.Width - 20);
+                cropMonY = Math.Clamp(
+                    previousImageCapture.CropOffsetMonitorY + (int)Math.Round(regionY.Value * previousImageCapture.ScaleY),
+                    0, monitor.Height - 20);
+                cropW = Math.Clamp((int)Math.Round(regionW.Value * previousImageCapture.ScaleX), 20, monitor.Width - cropMonX);
+                cropH = Math.Clamp((int)Math.Round(regionH.Value * previousImageCapture.ScaleY), 20, monitor.Height - cropMonY);
+            }
+            else
+            {
+                cropMonX = Math.Clamp(regionX.Value, 0, monitor.Width - 20);
+                cropMonY = Math.Clamp(regionY.Value, 0, monitor.Height - 20);
+                cropW = Math.Clamp(regionW.Value, 20, monitor.Width - cropMonX);
+                cropH = Math.Clamp(regionH.Value, 20, monitor.Height - cropMonY);
+            }
         }
 
-        int maxWidth = fullResolution ? int.MaxValue : (turboMode ? 1024 : 1280);
+        // Decoupled crisp resolution: never degrade Turbo/Hyper below 1280px (tiny text becomes unreadable)
+        int maxWidth = fullResolution ? int.MaxValue : 1280;
         int targetW = cropW;
         int targetH = cropH;
         if (cropW > maxWidth)
@@ -235,14 +316,202 @@ public sealed class ScreenCaptureService
 
         var windows = _uia.ListWindows(monitor.Index);
         var fgWin = windows.FirstOrDefault(w => w.IsForeground);
+        bool isRemoteCanvas = IsRemoteCanvasProcess(fgWin?.ProcessName);
+        bool isBrowserOrCanvas = IsBrowserOrCanvasProcess(fgWin?.ProcessName);
+        bool isElevatedFg = fgWin != null && fgWin.IsElevated && !Win32.CurrentProcessIsElevated;
 
-        var uiaTask = (includeUiTree || annotate)
-            ? Task.Run(() => _uia.CollectInteractiveElements(
-                monitor, cropMonX, cropMonY, cropW, cropH, scaleX, scaleY, windows,
-                timeoutMs: turboMode ? 400 : 600))
+        int uiaTimeoutMs = isRemoteCanvas
+            ? 70
+            : (profile == SpeedProfile.Hyper ? 240 : profile == SpeedProfile.Turbo ? 340 : 480);
+
+        long uiaMs = 0;
+        var uiaTask = (includeUiTree || (includeImage && annotate == true)) && !isElevatedFg
+            ? Task.Run(() =>
+            {
+                var swU = Stopwatch.StartNew();
+                var els = _uia.CollectInteractiveElements(
+                    monitor, cropMonX, cropMonY, cropW, cropH, scaleX, scaleY, windows,
+                    maxElements: isRemoteCanvas ? 20 : 80,
+                    timeoutMs: uiaTimeoutMs,
+                    shallowOnly: isRemoteCanvas);
+                swU.Stop();
+                uiaMs = swU.ElapsedMilliseconds;
+                return els;
+            }, ct)
             : Task.FromResult(new List<UiElementInfo>());
 
-        using var rawBmp = new Bitmap(cropW, cropH, PixelFormat.Format24bppRgb);
+        // Grab native 1:1 raw frame via DXGI (~3-6ms warm)
+        var swCap = Stopwatch.StartNew();
+        using var rawBmp = GrabCropBitmap(monitor, cropMonX, cropMonY, cropW, cropH, out string captureBackend);
+
+        // Kick off native-resolution OCR IMMEDIATELY (overlaps with BOTH UIA3 AND ResizeCrisp!)
+        // Runs by default whenever Native OCR is enabled unless explicitly disabled via ocr: false.
+        bool shouldRunOcr = _ocr.IsAvailable && (runOcr == true || (runOcr != false && enableAutoOcr));
+        long ocrMs = 0;
+        Task<List<OcrLineInfo>>? ocrTask = null;
+        if (shouldRunOcr)
+        {
+            const int maxOcrWidth = 2560;
+            Bitmap? scaledOcrBmp = null;
+            double ocrToPhysX = 1.0, ocrToPhysY = 1.0;
+            Windows.Graphics.Imaging.SoftwareBitmap? ocrSoftBmp;
+            try
+            {
+                if (rawBmp.Width > maxOcrWidth)
+                {
+                    int ow = maxOcrWidth;
+                    int oh = Math.Max(1, (int)Math.Round(rawBmp.Height * ((double)ow / rawBmp.Width)));
+                    scaledOcrBmp = ResizeCrisp(rawBmp, ow, oh);
+                    ocrToPhysX = (double)cropW / ow;
+                    ocrToPhysY = (double)cropH / oh;
+                    ocrSoftBmp = NativeOcrService.CreateSoftwareBitmap(scaledOcrBmp);
+                }
+                else
+                {
+                    ocrSoftBmp = NativeOcrService.CreateSoftwareBitmap(rawBmp);
+                }
+            }
+            finally
+            {
+                scaledOcrBmp?.Dispose();
+            }
+
+            if (ocrSoftBmp != null)
+            {
+                double ox = ocrToPhysX, oy = ocrToPhysY;
+                ocrTask = Task.Run(async () =>
+                {
+                    var swOcr = Stopwatch.StartNew();
+                    var res = await _ocr.RecognizeAsync(ocrSoftBmp, monitor, cropMonX, cropMonY, ox, oy, scaleX, scaleY, ct);
+                    swOcr.Stop();
+                    ocrMs = swOcr.ElapsedMilliseconds;
+                    return res;
+                }, ct);
+            }
+        }
+
+        // Resize for the visual screenshot concurrently while UIA3 & OCR execute on background threads!
+        Bitmap? workingBmp = null;
+        if (includeImage)
+        {
+            workingBmp = (targetW == cropW && targetH == cropH)
+                ? rawBmp
+                : ResizeCrisp(rawBmp, targetW, targetH);
+        }
+        swCap.Stop();
+
+        try
+        {
+            var elements = await uiaTask;
+            var ocrLines = ocrTask != null ? await ocrTask : new List<OcrLineInfo>();
+
+            bool effectiveGrid = includeImage && (showGrid ?? (isBrowserOrCanvas || isElevatedFg || elements.Count < 8 || isRegionCrop));
+            int gridStep = (isRegionCrop && Math.Max(targetW, targetH) <= 700) ? 50 : 100;
+            bool effectiveAnnotate = includeImage && (annotate ?? (!isRemoteCanvas && (!isBrowserOrCanvas || elements.Count <= 28)));
+
+            int? lastClickImgX = null, lastClickImgY = null;
+            string imageBase64 = string.Empty;
+            string mimeType = "image/jpeg";
+            string savedPath = string.Empty;
+
+            if (includeImage && workingBmp != null)
+            {
+                if (effectiveGrid)
+                {
+                    DrawCoordinateGrid(workingBmp, gridStep);
+                }
+
+                if (effectiveAnnotate && elements.Count > 0)
+                {
+                    DrawSetOfMarkBadges(workingBmp, elements);
+                }
+
+                if (lastClickMarker.HasValue)
+                {
+                    int relX = lastClickMarker.Value.ScreenX - (monitor.X + cropMonX);
+                    int relY = lastClickMarker.Value.ScreenY - (monitor.Y + cropMonY);
+                    if (relX >= 0 && relX < cropW && relY >= 0 && relY < cropH)
+                    {
+                        int cx = Math.Clamp((int)Math.Round(relX / scaleX), 0, workingBmp.Width - 1);
+                        int cy = Math.Clamp((int)Math.Round(relY / scaleY), 0, workingBmp.Height - 1);
+                        lastClickImgX = cx;
+                        lastClickImgY = cy;
+                        DrawLastClickCrosshair(workingBmp, cx, cy);
+                    }
+                }
+
+                // Use lossless PNG for tight region crops (crisp text & tiny payload), high-clarity JPEG otherwise
+                bool usePng = isRegionCrop && targetW <= 900 && targetH <= 700;
+                byte[] encodedBytes;
+                string fileName;
+
+                if (usePng)
+                {
+                    encodedBytes = EncodePng(workingBmp);
+                    mimeType = "image/png";
+                    fileName = "latest.png";
+                }
+                else
+                {
+                    long jpegQuality = fullResolution ? 88L : (profile == SpeedProfile.Balanced ? 84L : 82L);
+                    encodedBytes = EncodeJpeg(workingBmp, jpegQuality);
+                    mimeType = "image/jpeg";
+                    fileName = "latest.jpg";
+                }
+
+                imageBase64 = Convert.ToBase64String(encodedBytes);
+                savedPath = Path.Combine(_captureDir, fileName);
+                SaveBytesFireAndForget(savedPath, encodedBytes);
+            }
+
+            return new ScreenCaptureResult
+            {
+                Monitor = monitor,
+                ImageWidth = targetW,
+                ImageHeight = targetH,
+                ScaleX = scaleX,
+                ScaleY = scaleY,
+                CropOffsetMonitorX = cropMonX,
+                CropOffsetMonitorY = cropMonY,
+                CropPhysicalWidth = cropW,
+                CropPhysicalHeight = cropH,
+                GridOverlayDrawn = effectiveGrid,
+                GridSpacingPx = gridStep,
+                CaptureBackend = captureBackend,
+                UiaBackend = _uia.BackendName,
+                CaptureMs = swCap.ElapsedMilliseconds,
+                UiaMs = uiaMs,
+                OcrMs = ocrMs,
+                OcrRan = shouldRunOcr,
+                LastClickImageX = lastClickImgX,
+                LastClickImageY = lastClickImgY,
+                ElevatedForegroundWarning = BuildElevatedWarning(fgWin),
+                SavedPath = savedPath,
+                ImageBase64 = imageBase64,
+                ImageMimeType = mimeType,
+                Elements = elements,
+                OcrLines = ocrLines,
+                Windows = windows,
+                ForegroundWindow = fgWin
+            };
+        }
+        finally
+        {
+            if (workingBmp != null && !ReferenceEquals(workingBmp, rawBmp))
+                workingBmp.Dispose();
+        }
+    }
+
+    private Bitmap GrabCropBitmap(MonitorInfoDto monitor, int cropMonX, int cropMonY, int cropW, int cropH, out string backend)
+    {
+        if (_dxgi.TryCaptureCrop(monitor, cropMonX, cropMonY, cropW, cropH, out var dxgiBmp) && dxgiBmp != null)
+        {
+            backend = "DXGI";
+            return dxgiBmp;
+        }
+
+        backend = "GDI";
+        var rawBmp = new Bitmap(cropW, cropH, PixelFormat.Format24bppRgb);
         using (var g = Graphics.FromImage(rawBmp))
         {
             g.CopyFromScreen(
@@ -253,83 +522,266 @@ public sealed class ScreenCaptureService
                 new Size(cropW, cropH),
                 CopyPixelOperation.SourceCopy);
         }
-
-        using var finalBmp = (targetW == cropW && targetH == cropH)
-            ? new Bitmap(rawBmp)
-            : ResizeFastCrisp(rawBmp, targetW, targetH, turboMode);
-
-        var elements = uiaTask.GetAwaiter().GetResult();
-
-        bool effectiveGrid = showGrid ?? (
-            (fgWin != null && AutoGridProcesses.Contains(fgWin.ProcessName)) ||
-            elements.Count < 8
-        );
-
-        if (effectiveGrid)
-        {
-            DrawCoordinateGrid(finalBmp);
-        }
-
-        if (annotate && elements.Count > 0)
-        {
-            DrawSetOfMarkBadges(finalBmp, elements);
-        }
-
-        long jpegQuality = fullResolution ? 86L : (turboMode ? 70L : 76L);
-        byte[] jpegBytes = EncodeJpeg(finalBmp, jpegQuality);
-        string savedPath = Path.Combine(_captureDir, "latest.jpg");
-        try { File.WriteAllBytes(savedPath, jpegBytes); } catch { }
-
-        return new ScreenCaptureResult
-        {
-            Monitor = monitor,
-            ImageWidth = targetW,
-            ImageHeight = targetH,
-            ScaleX = scaleX,
-            ScaleY = scaleY,
-            CropOffsetMonitorX = cropMonX,
-            CropOffsetMonitorY = cropMonY,
-            GridOverlayDrawn = effectiveGrid,
-            SavedPath = savedPath,
-            ImageBase64 = Convert.ToBase64String(jpegBytes),
-            ImageMimeType = "image/jpeg",
-            Elements = elements,
-            Windows = windows,
-            ForegroundWindow = fgWin
-        };
+        return rawBmp;
     }
 
-    private static Bitmap ResizeFastCrisp(Bitmap src, int width, int height, bool turboMode)
+    /// <summary>
+    /// Captures a lightweight pre-action baseline so WaitForVisualStabilityAsync can distinguish
+    /// "action finished and settled on NEW UI" from "slow web page hasn't started painting yet".
+    /// </summary>
+    public SettleBaseline CaptureSettleBaseline(MonitorInfoDto monitor)
+    {
+        // Drain any stale pre-action DXGI frame metadata in 0ms
+        bool dxgiOk = _dxgi.TryPollDirtyRects(monitor, 0, out _, out _, out _);
+        byte[]? thumb = dxgiOk ? null : SampleThumbnailFastGdi(monitor);
+        return new SettleBaseline { DxgiActive = dxgiOk, ThumbRgb = thumb };
+    }
+
+    /// <summary>
+    /// Hardware-accelerated visual settle:
+    /// - Uses DXGI dirty-rect metadata (zero CPU pixel copies, <1ms/poll) when available,
+    ///   falling back to direct GDI StretchBlt into a 96x54 DIB (zero full-res allocations!).
+    /// - Compares against pre-action baseline so web navigations aren't snapped prematurely.
+    /// - Detects animated plateaus (blinking carets, videos, small spinners) so clicks never burn full timeout.
+    /// </summary>
+    public async Task<(int ElapsedMs, bool SawVisualChange)> WaitForVisualStabilityAsync(
+        MonitorInfoDto monitor,
+        int minWaitMs,
+        int maxWaitMs,
+        CancellationToken ct,
+        SettleBaseline? baseline = null,
+        SpeedProfile profile = SpeedProfile.Turbo)
+    {
+        var sw = Stopwatch.StartNew();
+        int initialDelay = Math.Clamp(minWaitMs, 20, 1200);
+        await InputEngine.PreciseDelayAsync(initialDelay, ct);
+
+        int capMs = Math.Clamp(maxWaitMs, initialDelay + 120, 6000);
+        int responseWaitCap = profile switch
+        {
+            SpeedProfile.Hyper => Math.Min(capMs, 175),
+            SpeedProfile.Turbo => Math.Min(capMs, 280),
+            _ => Math.Min(capMs, 400)
+        };
+
+        int pollIntervalMs = profile == SpeedProfile.Hyper ? 35 : 60;
+        long significantDirtyPx = Math.Max(2200, (long)(monitor.Width * monitor.Height * 0.0012));
+
+        // Fast Path: DXGI dirty-rect hardware event polling
+        if (_dxgi.TryPollDirtyRects(monitor, 0, out long initDirtyArea, out _, out bool initUpdated))
+        {
+            bool sawChange = initUpdated && initDirtyArea >= significantDirtyPx;
+            int quietStreak = 0;
+            int smallAnimStreak = 0;
+
+            while (sw.ElapsedMilliseconds < capMs)
+            {
+                ct.ThrowIfCancellationRequested();
+                bool ok = _dxgi.TryPollDirtyRects(monitor, pollIntervalMs, out long dirtyArea, out _, out bool updated);
+                if (!ok) break; // fallback below if DXGI lost access mid-wait
+
+                if (updated && dirtyArea >= significantDirtyPx)
+                {
+                    sawChange = true;
+                    quietStreak = 0;
+                    // If dirty area is tiny (<1.5% of screen, e.g. a small loading spinner/video) repeatedly, plateau out cleanly
+                    long smallAnimCap = (long)(monitor.Width * monitor.Height * 0.015);
+                    if (dirtyArea < smallAnimCap)
+                    {
+                        smallAnimStreak++;
+                        if (smallAnimStreak >= 5)
+                            return ((int)sw.ElapsedMilliseconds, true);
+                    }
+                    else
+                    {
+                        smallAnimStreak = 0;
+                    }
+                }
+                else
+                {
+                    quietStreak++;
+                    if (sawChange && quietStreak >= 2)
+                        return ((int)sw.ElapsedMilliseconds, true);
+
+                    if (!sawChange && sw.ElapsedMilliseconds >= responseWaitCap)
+                        return ((int)sw.ElapsedMilliseconds, false);
+                }
+            }
+
+            return ((int)sw.ElapsedMilliseconds, sawChange);
+        }
+
+        // Fallback Path: Direct GDI StretchBlt into 96x54 buffer (zero full-res Bitmap allocations!)
+        byte[]? baseThumb = baseline?.ThumbRgb;
+        byte[]? prev = SampleThumbnailFastGdi(monitor);
+        if (prev == null) return ((int)sw.ElapsedMilliseconds, false);
+
+        bool gdiSawChange = baseThumb != null && baseThumb.Length == prev.Length &&
+                            CountChangedSamplePixels(baseThumb, prev, channelThreshold: 16) >= 8;
+        int gdiStableStreak = 0;
+        int gdiSmallAnimStreak = 0;
+
+        while (sw.ElapsedMilliseconds < capMs)
+        {
+            await InputEngine.PreciseDelayAsync(pollIntervalMs, ct);
+            byte[]? curr = SampleThumbnailFastGdi(monitor);
+            if (curr == null || curr.Length != prev.Length)
+                break;
+
+            int delta = CountChangedSamplePixels(prev, curr, channelThreshold: 18);
+            prev = curr;
+
+            if (delta >= 7)
+            {
+                gdiSawChange = true;
+                gdiStableStreak = 0;
+                if (delta < 35)
+                {
+                    gdiSmallAnimStreak++;
+                    if (gdiSmallAnimStreak >= 5)
+                        break;
+                }
+                else
+                {
+                    gdiSmallAnimStreak = 0;
+                }
+            }
+            else
+            {
+                gdiStableStreak++;
+                if (gdiSawChange && gdiStableStreak >= 2)
+                    break;
+                if (!gdiSawChange && sw.ElapsedMilliseconds >= responseWaitCap)
+                    break;
+            }
+        }
+
+        return ((int)sw.ElapsedMilliseconds, gdiSawChange);
+    }
+
+    /// <summary>
+    /// Direct GDI StretchBlt from screen HDC into a tiny 96x54 DIB — ~2-5ms with zero full-res allocation.
+    /// </summary>
+    private static byte[]? SampleThumbnailFastGdi(MonitorInfoDto monitor)
+    {
+        const int sampleW = 96;
+        const int sampleH = 54;
+        IntPtr screenDc = IntPtr.Zero;
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr hDib = IntPtr.Zero;
+        IntPtr oldObj = IntPtr.Zero;
+
+        try
+        {
+            screenDc = Win32.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return null;
+
+            memDc = Win32.CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) return null;
+
+            var bmi = new Win32.BITMAPINFO
+            {
+                bmiHeader = new Win32.BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<Win32.BITMAPINFOHEADER>(),
+                    biWidth = sampleW,
+                    biHeight = -sampleH,
+                    biPlanes = 1,
+                    biBitCount = 24,
+                    biCompression = Win32.BI_RGB
+                }
+            };
+
+            hDib = Win32.CreateDIBSection(memDc, ref bmi, Win32.DIB_RGB_COLORS, out IntPtr bits, IntPtr.Zero, 0);
+            if (hDib == IntPtr.Zero || bits == IntPtr.Zero) return null;
+
+            oldObj = Win32.SelectObject(memDc, hDib);
+            Win32.SetStretchBltMode(memDc, Win32.COLORONCOLOR);
+            bool ok = Win32.StretchBlt(
+                memDc, 0, 0, sampleW, sampleH,
+                screenDc, monitor.X, monitor.Y, monitor.Width, monitor.Height,
+                Win32.SRCCOPY);
+
+            if (!ok) return null;
+
+            int stride = ((sampleW * 3 + 3) / 4) * 4;
+            byte[] buf = new byte[stride * sampleH];
+            Marshal.Copy(bits, buf, 0, buf.Length);
+            return buf;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero) Win32.SelectObject(memDc, oldObj);
+            if (hDib != IntPtr.Zero) Win32.DeleteObject(hDib);
+            if (memDc != IntPtr.Zero) Win32.DeleteDC(memDc);
+            if (screenDc != IntPtr.Zero) Win32.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    private static Bitmap ResizeCrisp(Bitmap src, int width, int height)
     {
         var dest = new Bitmap(width, height, PixelFormat.Format24bppRgb);
         using var g = Graphics.FromImage(dest);
-        g.CompositingQuality = turboMode ? CompositingQuality.HighSpeed : CompositingQuality.HighQuality;
-        g.InterpolationMode = turboMode ? InterpolationMode.Bilinear : InterpolationMode.HighQualityBilinear;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
         g.SmoothingMode = SmoothingMode.HighSpeed;
         g.PixelOffsetMode = PixelOffsetMode.Half;
         g.DrawImage(src, 0, 0, width, height);
         return dest;
     }
 
-    private static void DrawCoordinateGrid(Bitmap bmp)
+    /// <summary>
+    /// Dual-contrast precision ruler grid readable on BOTH pure-white web pages and pure-black terminals,
+    /// with 50px edge sub-ticks (or 50px full grid on tight region crops).
+    /// </summary>
+    private static void DrawCoordinateGrid(Bitmap bmp, int step = 100)
     {
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-        const int step = 100;
-        using var majorPen = new Pen(Color.FromArgb(95, 56, 189, 248), 1f);
-        using var minorPen = new Pen(Color.FromArgb(50, 226, 232, 240), 1f);
-        using var dotBrush = new SolidBrush(Color.FromArgb(145, 56, 189, 248));
-        using var labelBg = new SolidBrush(Color.FromArgb(205, 11, 16, 32));
+        int majorStep = step * 2;
+        int tickStep = Math.Max(25, step / 2);
+
+        // Dual-contrast strokes: dark slate base + vivid cyan accent so lines never vanish on white OR black UIs
+        using var majorDarkPen = new Pen(Color.FromArgb(65, 15, 23, 42), 1.5f);
+        using var majorCyanPen = new Pen(Color.FromArgb(115, 2, 132, 199), 1f);
+        using var minorPen = new Pen(Color.FromArgb(85, 71, 85, 105), 1f) { DashStyle = DashStyle.Dot };
+        using var tickPen = new Pen(Color.FromArgb(160, 56, 189, 248), 1.2f);
+        using var dotBrush = new SolidBrush(Color.FromArgb(170, 14, 165, 233));
+        using var labelBg = new SolidBrush(Color.FromArgb(220, 11, 16, 32));
         using var labelText = new SolidBrush(Color.FromArgb(255, 125, 211, 252));
         using var font = new Font("Consolas", 9.5f, FontStyle.Bold, GraphicsUnit.Pixel);
 
-        // Vertical grid lines + top and bottom X ruler labels
+        // 50px sub-ticks along top & left borders
+        for (int x = tickStep; x < bmp.Width; x += tickStep)
+        {
+            if (x % step != 0)
+                g.DrawLine(tickPen, x, 0, x, 6);
+        }
+        for (int y = tickStep; y < bmp.Height; y += tickStep)
+        {
+            if (y % step != 0)
+                g.DrawLine(tickPen, 0, y, 6, y);
+        }
+
+        // Vertical grid lines + top/bottom X ruler labels
         for (int x = step; x < bmp.Width; x += step)
         {
-            bool major = (x % 200) == 0;
-            g.DrawLine(major ? majorPen : minorPen, x, 0, x, bmp.Height);
+            bool major = (x % majorStep) == 0;
+            if (major)
+            {
+                g.DrawLine(majorDarkPen, x, 0, x, bmp.Height);
+                g.DrawLine(majorCyanPen, x, 0, x, bmp.Height);
+            }
+            else
+            {
+                g.DrawLine(minorPen, x, 0, x, bmp.Height);
+            }
 
             string lbl = x.ToString();
             var sz = g.MeasureString(lbl, font);
@@ -347,11 +799,19 @@ public sealed class ScreenCaptureService
             }
         }
 
-        // Horizontal grid lines + left and right Y ruler labels
+        // Horizontal grid lines + left/right Y ruler labels
         for (int y = step; y < bmp.Height; y += step)
         {
-            bool major = (y % 200) == 0;
-            g.DrawLine(major ? majorPen : minorPen, 0, y, bmp.Width, y);
+            bool major = (y % majorStep) == 0;
+            if (major)
+            {
+                g.DrawLine(majorDarkPen, 0, y, bmp.Width, y);
+                g.DrawLine(majorCyanPen, 0, y, bmp.Width, y);
+            }
+            else
+            {
+                g.DrawLine(minorPen, 0, y, bmp.Width, y);
+            }
 
             string lbl = y.ToString();
             var sz = g.MeasureString(lbl, font);
@@ -369,10 +829,10 @@ public sealed class ScreenCaptureService
             }
         }
 
-        // Subtle intersection dots at major 200px crossings
-        for (int x = 200; x < bmp.Width; x += 200)
+        // Intersection dots at major crossings
+        for (int x = majorStep; x < bmp.Width; x += majorStep)
         {
-            for (int y = 200; y < bmp.Height; y += 200)
+            for (int y = majorStep; y < bmp.Height; y += majorStep)
             {
                 g.FillEllipse(dotBrush, x - 2, y - 2, 4, 4);
             }
@@ -385,11 +845,14 @@ public sealed class ScreenCaptureService
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-        using var boxPen = new Pen(Color.FromArgb(190, 56, 189, 248), 1.5f);
+        using var boxPen = new Pen(Color.FromArgb(185, 14, 165, 233), 1.5f);
+        using var focusPen = new Pen(Color.FromArgb(230, 168, 85, 247), 2f);
         using var badgeBg = new SolidBrush(Color.FromArgb(235, 15, 23, 42));
         using var badgeBorder = new Pen(Color.FromArgb(255, 96, 165, 250), 1f);
         using var textBrush = new SolidBrush(Color.White);
-        using var font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var font = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Pixel);
+
+        var placedBadges = new List<Rectangle>(elements.Count);
 
         foreach (var el in elements)
         {
@@ -398,107 +861,68 @@ public sealed class ScreenCaptureService
             int w = Math.Clamp(el.ImageW, 2, bmp.Width - x - 1);
             int h = Math.Clamp(el.ImageH, 2, bmp.Height - y - 1);
 
-            g.DrawRectangle(boxPen, x, y, w, h);
+            g.DrawRectangle(el.HasFocus ? focusPen : boxPen, x, y, w, h);
 
             string label = el.Id.ToString();
             var textSize = g.MeasureString(label, font);
             int bw = (int)Math.Ceiling(textSize.Width) + 4;
             int bh = (int)Math.Ceiling(textSize.Height);
 
-            int bx = Math.Clamp(x, 0, bmp.Width - bw - 1);
-            int by = y >= bh ? y - bh : y;
+            // Try top-left, then top-right, then inside top-left, then bottom-left to avoid overlapping other badges
+            Rectangle[] candidates =
+            {
+                new(Math.Clamp(x, 0, bmp.Width - bw - 1), y >= bh ? y - bh : y, bw, bh),
+                new(Math.Clamp(x + w - bw, 0, bmp.Width - bw - 1), y >= bh ? y - bh : y, bw, bh),
+                new(Math.Clamp(x, 0, bmp.Width - bw - 1), Math.Clamp(y, 0, bmp.Height - bh - 1), bw, bh),
+                new(Math.Clamp(x, 0, bmp.Width - bw - 1), Math.Clamp(y + h, 0, bmp.Height - bh - 1), bw, bh)
+            };
 
-            var badgeRect = new Rectangle(bx, by, bw, bh);
-            g.FillRectangle(badgeBg, badgeRect);
-            g.DrawRectangle(badgeBorder, badgeRect);
-            g.DrawString(label, font, textBrush, bx + 2, by);
+            Rectangle chosen = candidates[0];
+            foreach (var cand in candidates)
+            {
+                if (!placedBadges.Any(p => p.IntersectsWith(cand)))
+                {
+                    chosen = cand;
+                    break;
+                }
+            }
+            placedBadges.Add(chosen);
+
+            g.FillRectangle(badgeBg, chosen);
+            g.DrawRectangle(badgeBorder, chosen);
+            g.DrawString(label, font, textBrush, chosen.X + 2, chosen.Y);
         }
     }
 
     /// <summary>
-    /// Waits briefly after an action until the monitor stops visually changing (for example,
-    /// page renders, window animations, or web loading spinners) so screenshots rarely capture
-    /// half-loaded states, while still returning fast (~220 to 300ms) for snappy local apps.
+    /// Draws a high-contrast magenta/white crosshair at the exact pixel clicked on see_after captures
+    /// (never visible on the user's real monitor) so the model can immediately see & self-correct any miss.
     /// </summary>
-    public async Task<int> WaitForVisualStabilityAsync(
-        MonitorInfoDto monitor,
-        int minWaitMs,
-        int maxWaitMs,
-        CancellationToken ct)
+    private static void DrawLastClickCrosshair(Bitmap bmp, int cx, int cy)
     {
-        var sw = Stopwatch.StartNew();
-        int initialDelay = Math.Clamp(minWaitMs, 30, 1500);
-        await Task.Delay(initialDelay, ct);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        int capMs = Math.Clamp(maxWaitMs, initialDelay + 120, 6000);
-        byte[]? prev = SampleThumbnailRgb(monitor);
-        if (prev == null) return (int)sw.ElapsedMilliseconds;
+        using var outlinePen = new Pen(Color.FromArgb(230, 15, 23, 42), 3.2f);
+        using var crossPen = new Pen(Color.FromArgb(245, 244, 63, 94), 1.8f); // vivid rose-magenta
 
-        int stableStreak = 0;
-        while (sw.ElapsedMilliseconds < capMs)
-        {
-            await Task.Delay(110, ct);
-            byte[]? curr = SampleThumbnailRgb(monitor);
-            if (curr == null || curr.Length != prev.Length)
-                break;
+        const int r = 11;
+        g.DrawEllipse(outlinePen, cx - r, cy - r, r * 2, r * 2);
+        g.DrawLine(outlinePen, cx - r - 4, cy, cx + r + 4, cy);
+        g.DrawLine(outlinePen, cx, cy - r - 4, cx, cy + r + 4);
 
-            int changedPixels = CountChangedSamplePixels(prev, curr, channelThreshold: 18);
-            prev = curr;
-
-            // Ignore tiny 1-6 pixel noise (blinking text carets or clock seconds),
-            // wait while spinners, layouts, or repaints are still actively updating.
-            if (changedPixels < 7)
-            {
-                stableStreak++;
-                if (stableStreak >= 2)
-                    break;
-            }
-            else
-            {
-                stableStreak = 0;
-            }
-        }
-
-        return (int)sw.ElapsedMilliseconds;
+        g.DrawEllipse(crossPen, cx - r, cy - r, r * 2, r * 2);
+        g.DrawLine(crossPen, cx - r - 4, cy, cx + r + 4, cy);
+        g.DrawLine(crossPen, cx, cy - r - 4, cx, cy + r + 4);
     }
 
-    private static byte[]? SampleThumbnailRgb(MonitorInfoDto monitor)
+    private static string? BuildElevatedWarning(WindowInfoDto? fgWin)
     {
-        const int sampleW = 96;
-        const int sampleH = 54;
-        try
+        if (fgWin != null && fgWin.IsElevated && !Win32.CurrentProcessIsElevated)
         {
-            using var raw = new Bitmap(monitor.Width, monitor.Height, PixelFormat.Format24bppRgb);
-            using (var g = Graphics.FromImage(raw))
-            {
-                g.CopyFromScreen(monitor.X, monitor.Y, 0, 0, new Size(monitor.Width, monitor.Height), CopyPixelOperation.SourceCopy);
-            }
-
-            using var thumb = new Bitmap(sampleW, sampleH, PixelFormat.Format24bppRgb);
-            using (var g = Graphics.FromImage(thumb))
-            {
-                g.InterpolationMode = InterpolationMode.Low;
-                g.CompositingQuality = CompositingQuality.HighSpeed;
-                g.DrawImage(raw, 0, 0, sampleW, sampleH);
-            }
-
-            var data = thumb.LockBits(new Rectangle(0, 0, sampleW, sampleH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-            try
-            {
-                int bytes = Math.Abs(data.Stride) * sampleH;
-                byte[] buf = new byte[bytes];
-                Marshal.Copy(data.Scan0, buf, 0, bytes);
-                return buf;
-            }
-            finally
-            {
-                thumb.UnlockBits(data);
-            }
+            return $"ELEVATED WINDOW (UIPI): Active window \"{fgWin.Title}\" ({fgWin.ProcessName}) is running as Administrator while DeepLink is non-elevated. Mouse/keyboard input to this window will be blocked by Windows UIPI unless DeepLink is run as Administrator or the user interacts directly (use desktop_pause_for_user).";
         }
-        catch
-        {
-            return null;
-        }
+        return null;
     }
 
     private static int CountChangedSamplePixels(byte[] a, byte[] b, int channelThreshold)
@@ -531,9 +955,24 @@ public sealed class ScreenCaptureService
         }
         return ms.ToArray();
     }
-}
 
-internal static class ColorExtensions
-{
-    public static Color FromRgbLike(int r, int g, int b) => Color.FromArgb(255, r, g, b);
+    private static byte[] EncodePng(Bitmap bmp)
+    {
+        using var ms = new MemoryStream(65536);
+        bmp.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    private static void SaveBytesFireAndForget(string path, byte[] bytes)
+    {
+        _ = Task.Run(() =>
+        {
+            try { File.WriteAllBytes(path, bytes); } catch { }
+        });
+    }
+
+    public void Dispose()
+    {
+        _dxgi.Dispose();
+    }
 }

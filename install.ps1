@@ -67,6 +67,7 @@ function Write-McpConfig([string]$PluginRoot, [string]$ExePath) {
         "desktop_click": { "eager": true },
         "desktop_type": { "eager": true },
         "desktop_run_actions": { "eager": true },
+        "desktop_pause_for_user": { "eager": true },
         "desktop_end_session": { "eager": true }
       }
     }

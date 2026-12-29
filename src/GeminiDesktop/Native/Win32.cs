@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 
 namespace GeminiDesktop.Native;
@@ -6,7 +9,9 @@ namespace GeminiDesktop.Native;
 public static class Win32
 {
     // Window Styles & Extended Styles
+    public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
+    public const int WS_POPUP = unchecked((int)0x80000000);
     public const int WS_EX_LAYERED = 0x00080000;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -25,12 +30,19 @@ public static class Win32
     public const uint WDA_NONE = 0x00000000;
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
-    // Low-level Keyboard Hook
+    // Low-level Keyboard & Mouse Hooks
     public const int WH_KEYBOARD_LL = 13;
+    public const int WH_MOUSE_LL = 14;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_SYSKEYDOWN = 0x0104;
+    public const int WM_MOUSEMOVE = 0x0200;
+    public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_RBUTTONDOWN = 0x0204;
+    public const int WM_MBUTTONDOWN = 0x0207;
     public const uint VK_ESCAPE = 0x1B;
     public const uint LLKHF_INJECTED = 0x00000010;
+    public const uint LLMHF_INJECTED = 0x00000001;
+    public const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
 
     // ShowWindow commands
     public const int SW_RESTORE = 9;
@@ -79,8 +91,28 @@ public static class Win32
     // DWM Cloak check (filters hidden UWP shell windows)
     public const int DWMWA_CLOAKED = 14;
 
+    // Process / Token query constants (for fast PID->name & UIPI elevation check)
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TOKEN_QUERY = 0x0008;
+    public const int TokenElevation = 20;
+
+    // GDI StretchBlt constants
+    public const int SRCCOPY = 0x00CC0020;
+    public const int COLORONCOLOR = 3;
+
+    // Window ownership / root lookup
+    public const uint GA_ROOT = 2;
+    public const uint GW_OWNER = 4;
+
+    // COM CoCreateInstance constants
+    public const uint CLSCTX_INPROC_SERVER = 0x1;
+
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    private static readonly ConcurrentDictionary<uint, (string Name, bool Elevated, long TickMs)> ProcessCache = new();
+    public static readonly bool CurrentProcessIsElevated = CheckCurrentProcessElevated();
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -106,6 +138,16 @@ public static class Win32
     {
         public uint vkCode;
         public uint scanCode;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
         public uint flags;
         public uint time;
         public IntPtr dwExtraInfo;
@@ -155,8 +197,24 @@ public static class Win32
         public ushort wParamH;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOKEN_ELEVATION
+    {
+        public uint TokenIsElevated;
+    }
+
+    // High-resolution multimedia timer (eliminates Windows 15.6ms Task.Delay quantization)
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    public static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    public static extern uint timeEndPeriod(uint uPeriod);
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -236,6 +294,18 @@ public static class Win32
     [DllImport("user32.dll")]
     public static extern int GetWindowTextLength(IntPtr hWnd);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr WindowFromPoint(POINT pt);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -249,6 +319,65 @@ public static class Win32
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, out TOKEN_ELEVATION TokenInformation, int TokenInformationLength, out int ReturnLength);
+
+    [DllImport("ole32.dll")]
+    public static extern int CoCreateInstance(
+        in Guid rclsid,
+        IntPtr pUnkOuter,
+        uint dwClsContext,
+        in Guid riid,
+        out IntPtr ppv);
+
+    [DllImport("oleaut32.dll")]
+    public static extern void SysFreeString(IntPtr bstr);
+
+    [DllImport("oleaut32.dll")]
+    public static extern int VariantClear(IntPtr pvarg);
+
+    // Direct GDI fast thumbnail StretchBlt
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeleteDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+    [DllImport("gdi32.dll")]
+    public static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool StretchBlt(
+        IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+        IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct ICONINFO
@@ -337,6 +466,95 @@ public static class Win32
         var sb = new StringBuilder(len + 1);
         _ = GetWindowText(hWnd, sb, sb.Capacity);
         return sb.ToString();
+    }
+
+    public static string GetWindowClassName(IntPtr hWnd)
+    {
+        var sb = new StringBuilder(128);
+        int len = GetClassName(hWnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : string.Empty;
+    }
+
+    /// <summary>
+    /// Fast cached Win32 process name and elevation lookup using PROCESS_QUERY_LIMITED_INFORMATION
+    /// (works even on elevated admin windows without throwing Process.GetProcessById exceptions).
+    /// </summary>
+    public static (string ProcessName, bool IsElevated) QueryProcessInfoFast(uint pid)
+    {
+        long now = Environment.TickCount64;
+        if (ProcessCache.TryGetValue(pid, out var cached) && now - cached.TickMs < 8000)
+        {
+            return (cached.Name, cached.Elevated);
+        }
+
+        string name = string.Empty;
+        bool elevated = false;
+
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc != IntPtr.Zero)
+        {
+            try
+            {
+                var sb = new StringBuilder(512);
+                uint size = (uint)sb.Capacity;
+                if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
+                {
+                    name = Path.GetFileNameWithoutExtension(sb.ToString(0, (int)size));
+                }
+
+                if (OpenProcessToken(hProc, TOKEN_QUERY, out IntPtr hToken))
+                {
+                    try
+                    {
+                        if (GetTokenInformation(hToken, TokenElevation, out var elev, Marshal.SizeOf<TOKEN_ELEVATION>(), out _))
+                        {
+                            elevated = elev.TokenIsElevated != 0;
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(hToken);
+                    }
+                }
+                else
+                {
+                    // If our non-elevated process cannot query the target token (ERROR_ACCESS_DENIED = 5),
+                    // the target process is running at a higher integrity level (Admin/System/UIPI-protected).
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 5 && !CurrentProcessIsElevated)
+                        elevated = true;
+                }
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+        else
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == 5 && !CurrentProcessIsElevated)
+                elevated = true;
+        }
+
+        if (ProcessCache.Count > 256)
+            ProcessCache.Clear();
+        ProcessCache[pid] = (name, elevated, now);
+        return (name, elevated);
+    }
+
+    private static bool CheckCurrentProcessElevated()
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(id);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static void ForceForegroundWindow(IntPtr hWnd)

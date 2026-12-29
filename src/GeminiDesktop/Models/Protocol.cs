@@ -3,6 +3,13 @@ using System.Text.Json.Serialization;
 
 namespace GeminiDesktop.Models;
 
+public enum SpeedProfile
+{
+    Balanced,
+    Turbo,
+    Hyper
+}
+
 public sealed class IpcRequest
 {
     [JsonPropertyName("command")]
@@ -95,6 +102,24 @@ public sealed class UiElementInfo
     [JsonPropertyName("automationId")]
     public string? AutomationId { get; set; }
 
+    [JsonPropertyName("source")]
+    public string Source { get; set; } = "uia"; // "uia" or "ocr"
+
+    [JsonPropertyName("hasFocus")]
+    public bool HasFocus { get; set; }
+
+    [JsonPropertyName("isReadOnly")]
+    public bool IsReadOnly { get; set; }
+
+    [JsonPropertyName("toggleState")]
+    public string? ToggleState { get; set; } // "checked", "unchecked", "indeterminate"
+
+    [JsonPropertyName("isSelected")]
+    public bool? IsSelected { get; set; }
+
+    [JsonPropertyName("expandState")]
+    public string? ExpandState { get; set; } // "expanded", "collapsed"
+
     // Coordinates in the captured screenshot image space (0..imageWidth, 0..imageHeight)
     [JsonPropertyName("imageX")]
     public int ImageX { get; set; }
@@ -127,11 +152,55 @@ public sealed class UiElementInfo
     [JsonIgnore]
     public int ScreenH { get; set; }
 
+    // Preferred clickable point (from UIA ClickablePoint when valid, otherwise center)
     [JsonIgnore]
-    public int CenterScreenX => ScreenX + ScreenW / 2;
+    public int ClickScreenX { get; set; }
 
     [JsonIgnore]
+    public int ClickScreenY { get; set; }
+
+    [JsonIgnore]
+    public int CenterScreenX => ClickScreenX != 0 || ClickScreenY != 0 ? ClickScreenX : ScreenX + ScreenW / 2;
+
+    [JsonIgnore]
+    public int CenterScreenY => ClickScreenX != 0 || ClickScreenY != 0 ? ClickScreenY : ScreenY + ScreenH / 2;
+}
+
+public sealed class OcrWordInfo
+{
+    public string Text { get; set; } = string.Empty;
+    public int LineIndex { get; set; }
+    public int ImageX { get; set; }
+    public int ImageY { get; set; }
+    public int ImageW { get; set; }
+    public int ImageH { get; set; }
+    public int ScreenX { get; set; }
+    public int ScreenY { get; set; }
+    public int ScreenW { get; set; }
+    public int ScreenH { get; set; }
+    public int CenterImageX => ImageX + ImageW / 2;
+    public int CenterImageY => ImageY + ImageH / 2;
+    public int CenterScreenX => ScreenX + ScreenW / 2;
     public int CenterScreenY => ScreenY + ScreenH / 2;
+}
+
+public sealed class OcrLineInfo
+{
+    public int LineIndex { get; set; }
+    public string Text { get; set; } = string.Empty;
+    public int ImageX { get; set; }
+    public int ImageY { get; set; }
+    public int ImageW { get; set; }
+    public int ImageH { get; set; }
+    public int ScreenX { get; set; }
+    public int ScreenY { get; set; }
+    public int ScreenW { get; set; }
+    public int ScreenH { get; set; }
+    public int CenterImageX => ImageX + ImageW / 2;
+    public int CenterImageY => ImageY + ImageH / 2;
+    public int CenterScreenX => ScreenX + ScreenW / 2;
+    public int CenterScreenY => ScreenY + ScreenH / 2;
+    public List<OcrWordInfo> Words { get; set; } = new();
 }
 
 public sealed class WindowInfoDto
@@ -160,6 +229,9 @@ public sealed class WindowInfoDto
     [JsonPropertyName("isMaximized")]
     public bool IsMaximized { get; set; }
 
+    [JsonPropertyName("isElevated")]
+    public bool IsElevated { get; set; }
+
     [JsonPropertyName("x")]
     public int X { get; set; }
 
@@ -171,6 +243,9 @@ public sealed class WindowInfoDto
 
     [JsonPropertyName("height")]
     public int Height { get; set; }
+
+    [JsonIgnore]
+    public int ZOrder { get; set; }
 }
 
 public sealed class ScreenCaptureResult
@@ -182,11 +257,27 @@ public sealed class ScreenCaptureResult
     public double ScaleY { get; set; } = 1.0;
     public int CropOffsetMonitorX { get; set; } // physical monitor-relative crop offset
     public int CropOffsetMonitorY { get; set; }
+    public int CropPhysicalWidth { get; set; }
+    public int CropPhysicalHeight { get; set; }
+    public bool IsCropped => CropOffsetMonitorX != 0 || CropOffsetMonitorY != 0 ||
+                             (CropPhysicalWidth > 0 && CropPhysicalWidth < Monitor.Width) ||
+                             (CropPhysicalHeight > 0 && CropPhysicalHeight < Monitor.Height);
     public bool GridOverlayDrawn { get; set; }
+    public int GridSpacingPx { get; set; } = 100;
+    public string CaptureBackend { get; set; } = "GDI";
+    public string UiaBackend { get; set; } = "UIA3";
+    public long CaptureMs { get; set; }
+    public long UiaMs { get; set; }
+    public long OcrMs { get; set; }
+    public bool OcrRan { get; set; }
+    public int? LastClickImageX { get; set; }
+    public int? LastClickImageY { get; set; }
+    public string? ElevatedForegroundWarning { get; set; }
     public string SavedPath { get; set; } = string.Empty;
     public string ImageBase64 { get; set; } = string.Empty;
     public string ImageMimeType { get; set; } = "image/jpeg";
     public List<UiElementInfo> Elements { get; set; } = new();
+    public List<OcrLineInfo> OcrLines { get; set; } = new();
     public List<WindowInfoDto> Windows { get; set; } = new();
     public WindowInfoDto? ForegroundWindow { get; set; }
 }

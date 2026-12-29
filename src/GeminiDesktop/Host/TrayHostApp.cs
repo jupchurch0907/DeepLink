@@ -70,21 +70,34 @@ public sealed class TrayHostApp : IDisposable
         };
         menu.Items.Add(monitorMenu);
 
+        var speedMenu = new WinForms.ToolStripMenuItem("Speed Profile");
+        var balItem = new WinForms.ToolStripMenuItem("Balanced (smooth visual)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Balanced);
+        var turboItem = new WinForms.ToolStripMenuItem("Turbo (fast & crisp)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Turbo);
+        var hyperItem = new WinForms.ToolStripMenuItem("Hyper (Skydive speed)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Hyper);
+        speedMenu.DropDownItems.AddRange(new WinForms.ToolStripItem[] { balItem, turboItem, hyperItem });
+        speedMenu.DropDownOpening += (_, _) =>
+        {
+            balItem.Checked = _controller.SpeedProfile == SpeedProfile.Balanced;
+            turboItem.Checked = _controller.SpeedProfile == SpeedProfile.Turbo;
+            hyperItem.Checked = _controller.SpeedProfile == SpeedProfile.Hyper;
+        };
+        menu.Items.Add(speedMenu);
+
         menu.Items.Add(new WinForms.ToolStripMenuItem("Preview Monitor Frame", null, async (_, _) => await _controller.PreviewFrameAsync(2600)));
         menu.Items.Add(new WinForms.ToolStripMenuItem("Preview All Monitors", null, async (_, _) => await _controller.PreviewAllMonitorsAsync(2600)));
 
-        var turboItem = new WinForms.ToolStripMenuItem("Turbo Speed Mode") { CheckOnClick = true, Checked = _controller.TurboMode };
-        turboItem.Click += (_, _) => _controller.TurboMode = turboItem.Checked;
+        var mouseTakeoverItem = new WinForms.ToolStripMenuItem("Yield on Physical Mouse Move") { CheckOnClick = true, Checked = _controller.YieldOnMouseMove };
+        mouseTakeoverItem.Click += (_, _) => _controller.YieldOnMouseMove = mouseTakeoverItem.Checked;
 
         var observerItem = new WinForms.ToolStripMenuItem("Read-Only Observer Mode") { CheckOnClick = true, Checked = _controller.ReadOnlyObserverMode };
         observerItem.Click += (_, _) => _controller.ReadOnlyObserverMode = observerItem.Checked;
 
         menu.Opening += (_, _) =>
         {
-            turboItem.Checked = _controller.TurboMode;
+            mouseTakeoverItem.Checked = _controller.YieldOnMouseMove;
             observerItem.Checked = _controller.ReadOnlyObserverMode;
         };
-        menu.Items.Add(turboItem);
+        menu.Items.Add(mouseTakeoverItem);
         menu.Items.Add(observerItem);
 
         menu.Items.Add(new WinForms.ToolStripSeparator());
@@ -102,7 +115,7 @@ public sealed class TrayHostApp : IDisposable
         {
             SessionState.Active => _controller.ReadOnlyObserverMode
                 ? $"DeepLink — OBSERVER (Monitor {mon.Index}) · Read-Only"
-                : $"DeepLink — ACTIVE (Monitor {mon.Index}) · ESC to stop",
+                : $"DeepLink — ACTIVE ({_controller.SpeedProfile}, Mon {mon.Index})",
             SessionState.PausedForUser => $"DeepLink — PAUSED (Monitor {mon.Index}) · Your Turn",
             SessionState.AbortedByEsc => "DeepLink — Stopped by ESC",
             _ => "DeepLink — Ready (Idle)"
@@ -150,7 +163,6 @@ public sealed class TrayHostApp : IDisposable
             using var borderPen = new Pen(Color.FromArgb(255, 56, 189, 248), 2f);
             g.DrawEllipse(borderPen, 2, 2, 28, 28);
 
-            // Four-point Gemini sparkle in center
             var pts = new PointF[]
             {
                 new(16, 6), new(18.8f, 13.2f),
