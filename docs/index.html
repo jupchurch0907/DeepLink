@@ -150,8 +150,8 @@
                       </div>
                       <div class="mock-workspace">
                         <div class="mock-card-row">
-                          <div class="mock-chip">UIA Tree: 58ms</div>
-                          <div class="mock-chip">IPC: &lt;1ms</div>
+                          <div class="mock-chip">DXGI: 3ms</div>
+                          <div class="mock-chip">UIA3 + OCR</div>
                         </div>
                         <div class="mock-target" id="mock-target">
                           <span class="som-badge">[14]</span>
@@ -268,9 +268,9 @@
                 <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"></path>
               </svg>
             </div>
-            <h3>UIA Trees &amp; Auto-Grid Precision</h3>
+            <h3>UIA3, Native OCR &amp; Auto-Grid</h3>
             <p>
-              Combines ~50ms cached Windows UI Automation snapshots with an automatic invisible 100px coordinate ruler grid for browsers, VMs, and remote desktop viewers.
+              Runs native COM UI Automation 3 and offline native-resolution Windows OCR in parallel alongside an automatic dual-contrast 100px/50px ruler grid for browsers, hybrid apps, VMs, and remote viewers.
             </p>
           </li>
 
@@ -280,9 +280,9 @@
                 <path d="M4 4l7.07 17 2.51-7.39L21 11.07z"></path>
               </svg>
             </div>
-            <h3>Glowing Native Cursor &amp; Batching</h3>
+            <h3>Hyper Speed &amp; Semantic Batching</h3>
             <p>
-              Swaps in a high-DPI glowing pointer with click ripples and action labels, while batching multi-step sequences into single-call <code>desktop_run_actions</code> runs.
+              Pick Balanced, Turbo, or Hyper speed profiles with a high-DPI glowing pointer while chaining multi-step UIA3, OCR, and <code>near_text</code> flows in a single <code>desktop_run_actions</code> call.
             </p>
           </li>
 
@@ -293,9 +293,9 @@
                 <path d="M12 8v4l2.5 2.5"></path>
               </svg>
             </div>
-            <h3>Smart Visual Settle</h3>
+            <h3>DXGI Capture &amp; Smart Settle</h3>
             <p>
-              Watches lightweight frame diffs before snapping follow-up screenshots so slow web apps and animations finish painting without wasted retry turns.
+              Uses GPU DXGI Desktop Duplication and hardware dirty-rect settling so pages and smooth-scroll animations finish painting before captures snap, with automatic GDI fallback.
             </p>
           </li>
 
@@ -336,14 +336,14 @@
               <span class="arch-badge">2</span>
               <div>
                 <h3><code>GeminiDesktop.exe --mcp</code></h3>
-                <p>Exposes 17 local MCP tools (6 core tools eager-loaded) and forwards requests over a per-user Windows Named Pipe.</p>
+                <p>Exposes 18 local MCP tools (7 core tools eager-loaded) and forwards requests over a per-user Windows Named Pipe with <code>CurrentUserOnly</code> isolation.</p>
               </div>
             </li>
             <li class="arch-step">
               <span class="arch-badge">3</span>
               <div>
                 <h3><code>GeminiDesktop.exe --tray</code></h3>
-                <p>Runs the capture-excluded WPF monitor frame, native glowing cursor, UI Automation engine, Control Panel, and global ESC hook.</p>
+                <p>Runs the capture-excluded WPF monitor frame, native glowing cursor, DXGI + UIA3 + Windows OCR engines, Control Panel, mouse takeover monitor, and global ESC hook.</p>
               </div>
             </li>
           </ol>
@@ -360,8 +360,8 @@
             <li class="safety-item">
               <span class="safety-dot swatch-esc" aria-hidden="true"></span>
               <div>
-                <h3>Instant Physical <code>ESC</code> Kill-Switch</h3>
-                <p>A low-level Windows keyboard hook halts automation immediately, releases held keys, restores your cursor, and latches <code>ABORTED_BY_ESC</code>.</p>
+                <h3>Instant <code>ESC</code> Kill-Switch &amp; Physical Mouse Takeover</h3>
+                <p>Press physical <code>ESC</code> to halt immediately and restore your cursor, or simply move or click your physical mouse to yield straight into warm-amber <em>Your Turn</em> pause mode.</p>
               </div>
             </li>
             <li class="safety-item">
@@ -382,7 +382,7 @@
               <span class="safety-dot swatch-active" aria-hidden="true"></span>
               <div>
                 <h3>Standard User Privileges (<code>asInvoker</code>)</h3>
-                <p>Never requests administrator elevation. Windows UIPI naturally prevents input injection into UAC prompts or elevated dialogs.</p>
+                <p>Never requests administrator elevation. Windows UIPI naturally prevents input injection into UAC prompts or elevated dialogs, and DeepLink flags Admin windows proactively.</p>
               </div>
             </li>
           </ul>
@@ -621,6 +621,7 @@ cd DeepLink
             <li><a href="https://github.com/jupchurch0907/DeepLink" target="_blank" rel="noopener noreferrer">Repository</a></li>
             <li><a href="https://github.com/jupchurch0907/DeepLink/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
             <li><a href="https://github.com/jupchurch0907/DeepLink/blob/main/README.md" target="_blank" rel="noopener noreferrer">Documentation</a></li>
+            <li><a href="https://github.com/jupchurch0907/DeepLink/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a></li>
             <li><a href="https://github.com/jupchurch0907/DeepLink/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></li>
           </ul>
         </nav>

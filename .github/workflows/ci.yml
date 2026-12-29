@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-validate:
     runs-on: windows-latest
@@ -18,26 +21,58 @@ jobs:
         with:
           dotnet-version: "9.0.x"
 
-      - name: Validate plugin manifests
+      - name: Validate plugin manifests and version sync
         shell: pwsh
         run: |
-          $null = Get-Content -Raw plugin.json | ConvertFrom-Json
+          $plugin = Get-Content -Raw plugin.json | ConvertFrom-Json
           $null = Get-Content -Raw mcp_config.template.json | ConvertFrom-Json
           $required = @(
             "plugin.json",
             "README.md",
+            "SECURITY.md",
             "LICENSE",
             "install.ps1",
             "uninstall.ps1",
             "agents/deeplink-operator.md",
             "assets/logo.svg",
             "rules/AGENTS.md",
-            "skills/windows-computer-use/SKILL.md"
+            "skills/windows-computer-use/SKILL.md",
+            "docs/index.html"
           )
           foreach ($f in $required) {
             if (-not (Test-Path $f)) { throw "Missing required plugin file: $f" }
           }
-          Write-Host "All required plugin files and JSON manifests are valid."
+
+          $pluginVer = $plugin.version
+          $csprojRaw = Get-Content -Raw src/GeminiDesktop/GeminiDesktop.csproj
+          $mcpRaw = Get-Content -Raw src/GeminiDesktop/Mcp/McpStdioServer.cs
+          $docsRaw = Get-Content -Raw docs/index.html
+          $panelRaw = Get-Content -Raw src/GeminiDesktop/Overlay/ControlPanelWindow.xaml
+
+          $csprojVer = if ($csprojRaw -match '<Version>([^<]+)</Version>') { $Matches[1] } else { '' }
+          $mcpVer = if ($mcpRaw -match '\["version"\]\s*=\s*"([^"]+)"') { $Matches[1] } else { '' }
+          $docsVer = if ($docsRaw -match 'class="version-pill">v([^<]+)<') { $Matches[1] } else { '' }
+          $panelMinor = if ($panelRaw -match 'DeepLink v(\d+\.\d+)') { $Matches[1] } else { '' }
+          $expectedMinor = ($pluginVer -split '\.')[0..1] -join '.'
+
+          $versions = [ordered]@{
+            "plugin.json"         = $pluginVer
+            "GeminiDesktop.csproj" = $csprojVer
+            "McpStdioServer.cs"   = $mcpVer
+            "docs/index.html"     = $docsVer
+          }
+          $versions.GetEnumerator() | ForEach-Object { Write-Host ("  {0,-22} = {1}" -f $_.Key, $_.Value) }
+          Write-Host ("  {0,-22} = v{1} (expected v{2})" -f "ControlPanelWindow", $panelMinor, $expectedMinor)
+
+          foreach ($kv in $versions.GetEnumerator()) {
+            if ($kv.Value -ne $pluginVer) {
+              throw "Version mismatch in $($kv.Key): expected '$pluginVer', found '$($kv.Value)'."
+            }
+          }
+          if ($panelMinor -ne $expectedMinor) {
+            throw "ControlPanelWindow header version mismatch: expected 'v$expectedMinor', found 'v$panelMinor'."
+          }
+          Write-Host "All required plugin files, JSON manifests, and release versions ($pluginVer) are in sync."
 
       - name: Build Release
         run: dotnet build src/GeminiDesktop/GeminiDesktop.csproj -c Release
