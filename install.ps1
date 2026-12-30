@@ -23,11 +23,35 @@ function Write-Warn([string]$Message) {
 }
 
 function Stop-RunningHost {
-    $procs = Get-Process -Name "GeminiDesktop" -ErrorAction SilentlyContinue
-    if ($procs) {
-        Write-Step "Stopping running DeepLink host before updating files..."
+    param([switch]$Quiet)
+    $procs = @(Get-Process -Name "GeminiDesktop" -ErrorAction SilentlyContinue)
+    if ($procs.Count -gt 0) {
+        if (-not $Quiet) {
+            Write-Step "Stopping running DeepLink host before updating files..."
+        }
         $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 600
+        $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function Clear-BinDirectory([string]$BinDest) {
+    if (-not (Test-Path -LiteralPath $BinDest)) {
+        return
+    }
+
+    $maxAttempts = 4
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        Stop-RunningHost -Quiet:($attempt -gt 1)
+        try {
+            Remove-Item -LiteralPath $BinDest -Recurse -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -eq $maxAttempts) {
+                throw "Could not replace '$BinDest' because a DeepLink process is still locking files (Google Antigravity may have auto-restarted the MCP bridge during the download). Close Google Antigravity and re-run the installer. Original error: $($_.Exception.Message)"
+            }
+            Start-Sleep -Milliseconds 350
+        }
     }
 }
 
@@ -126,9 +150,7 @@ try {
 
         $csproj = Join-Path $LocalRoot "src\GeminiDesktop\GeminiDesktop.csproj"
         $binDest = Join-Path $InstallDir "bin"
-        if (Test-Path $binDest) {
-            Remove-Item -Path $binDest -Recurse -Force
-        }
+        Clear-BinDirectory -BinDest $binDest
         New-Item -ItemType Directory -Path $binDest -Force | Out-Null
 
         Write-Step "Publishing DeepLink from source..."
@@ -149,10 +171,8 @@ try {
 
         $binSrc = Join-Path $LocalRoot "bin"
         $binDest = Join-Path $InstallDir "bin"
-        if (Test-Path $binDest) {
-            Remove-Item -Path $binDest -Recurse -Force
-        }
-        Copy-Item -Path $binSrc -Destination $binDest -Recurse -Force
+        Clear-BinDirectory -BinDest $binDest
+        Copy-Item -LiteralPath $binSrc -Destination $binDest -Recurse -Force
     }
     else {
         Write-Step "Checking GitHub Releases for $RepoOwner/$RepoName ($Version)..."
@@ -223,10 +243,8 @@ try {
         Copy-PluginFiles -SourceRoot $packageRoot -DestRoot $InstallDir
 
         $binDest = Join-Path $InstallDir "bin"
-        if (Test-Path $binDest) {
-            Remove-Item -Path $binDest -Recurse -Force
-        }
-        Copy-Item -Path (Join-Path $packageRoot "bin") -Destination $binDest -Recurse -Force
+        Clear-BinDirectory -BinDest $binDest
+        Copy-Item -LiteralPath (Join-Path $packageRoot "bin") -Destination $binDest -Recurse -Force
     }
 
     $exePath = Join-Path $InstallDir "bin\GeminiDesktop.exe"
