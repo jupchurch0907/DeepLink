@@ -117,6 +117,8 @@ public sealed class MonitorInfoDto
 
     [JsonPropertyName("workHeight")]
     public int WorkHeight { get; set; }
+
+    public override string ToString() => Label;
 }
 
 public sealed class UiElementInfo

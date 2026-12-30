@@ -253,10 +253,10 @@ public static class McpStdioServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "deeplink",
-                ["version"] = "1.7.3"
+                ["version"] = "1.7.4"
             },
             ["instructions"] =
-                "DeepLink v1.7.3 controls the user's Windows desktop with GPU DXGI capture, native COM UIA3, native-resolution Windows OCR, glowing monitor frame, custom DeepLink cursor, physical mouse/typing takeover, and global ESC kill-switch. " +
+                "DeepLink v1.7.4 controls the user's Windows desktop with GPU DXGI capture, native COM UIA3, native-resolution Windows OCR, glowing monitor frame, custom DeepLink cursor, physical mouse/typing takeover, and global ESC kill-switch. " +
                 "FASTEST VERIFIED WORKFLOW: (1) For an authorized, known native control where target and intended result are already clear, skip a separate discovery screenshot and call desktop_run_actions once (e.g. ensure_checked with screenshot_after=true, include_image=false, changes_only=true, ocr=false). Batch only known steps, validate every step before the first write, keep verification local, and stop at decisions requiring user input; reserve deeplink-operator for exploratory multi-turn visual workflows, and never spawn concurrent or recursive desktop operators. " +
                 "(2) Use desktop_read_ui for fast zero-image UIA3 discovery when native controls are unknown. For an unknown visual canvas, use a scoped visual observation (desktop_see_screen with window_title/process_name, or all_monitors=true when unnamed) when permitted. " +
                 "(3) Act directly from concise MCP text (step, target, outcome, evidence; on failure: completed steps, failed step, observed state, safe next action), preserving warnings and omitting sensitive contents. " +

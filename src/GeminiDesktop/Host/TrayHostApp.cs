@@ -61,7 +61,7 @@ public sealed class TrayHostApp : IDisposable
             foreach (var mon in _controller.ListMonitors())
             {
                 int idx = mon.Index;
-                var item = new WinForms.ToolStripMenuItem(mon.Label, null, (_, _) => _controller.SetTargetMonitor(idx))
+                var item = new WinForms.ToolStripMenuItem(mon.Label.Replace("&", "&&"), null, (_, _) => _controller.SetTargetMonitor(idx))
                 {
                     Checked = mon.IsSelected
                 };
@@ -71,7 +71,7 @@ public sealed class TrayHostApp : IDisposable
         menu.Items.Add(monitorMenu);
 
         var speedMenu = new WinForms.ToolStripMenuItem("Speed Profile");
-        var stdItem = new WinForms.ToolStripMenuItem("Standard (fast & crisp)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Standard);
+        var stdItem = new WinForms.ToolStripMenuItem("Standard (fast && crisp)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Standard);
         var hyperItem = new WinForms.ToolStripMenuItem("Hyperdrive (max native speed)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Hyperdrive);
         speedMenu.DropDownItems.AddRange(new WinForms.ToolStripItem[] { stdItem, hyperItem });
         speedMenu.DropDownOpening += (_, _) =>
@@ -84,7 +84,7 @@ public sealed class TrayHostApp : IDisposable
         menu.Items.Add(new WinForms.ToolStripMenuItem("Preview Monitor Frame", null, async (_, _) => await _controller.PreviewFrameAsync(2600)));
         menu.Items.Add(new WinForms.ToolStripMenuItem("Preview All Monitors", null, async (_, _) => await _controller.PreviewAllMonitorsAsync(2600)));
 
-        var mouseTakeoverItem = new WinForms.ToolStripMenuItem("Instant Physical Takeover (Mouse & Keyboard)") { CheckOnClick = true, Checked = _controller.YieldOnMouseMove };
+        var mouseTakeoverItem = new WinForms.ToolStripMenuItem("Instant Physical Takeover (Mouse && Keyboard)") { CheckOnClick = true, Checked = _controller.YieldOnMouseMove };
         mouseTakeoverItem.Click += (_, _) => _controller.YieldOnMouseMove = mouseTakeoverItem.Checked;
 
         var observerItem = new WinForms.ToolStripMenuItem("Read-Only Observer Mode") { CheckOnClick = true, Checked = _controller.ReadOnlyObserverMode };

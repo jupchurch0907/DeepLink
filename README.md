@@ -28,7 +28,7 @@ Because DeepLink runs locally as an Antigravity plugin, it runs on your existing
 
 ---
 
-## Key Features (v1.7.3)
+## Key Features (v1.7.4)
 
 - **GPU-Accelerated DXGI Capture & Zero-Readback Dirty-Rect Observation:** Uses zero-dependency COM `IDXGIOutputDuplication` (~3–6ms warm capture, ~2ms GPU-retained dirty-rect polling with deferred CPU readback, automatic GDI fallback on HDR/rotated outputs) and a single-owner multi-consumer display broker so pages and animations settle cleanly without redundant frame copies.
 - **3-Way Parallel Capture (DXGI + Native COM UIA3 + ROI-First Windows OCR):** Captures GPU pixels, single-IPC COM UIA3 trees (with `SetWinEventHook` change coalescing, `RuntimeId` tracking, popup/dropdown discovery, Z-order occlusion filtering, and clean pattern-verified states), and offline 1:1 native-resolution `Windows.Media.Ocr` (inspecting dirty regions first with bounded expansion and explicit completeness reporting), with zero external NuGet packages, zero API keys, and ~100ms end-to-end.
@@ -253,8 +253,8 @@ dotnet publish .\src\GeminiDesktop\GeminiDesktop.csproj -c Release -o .\dist --n
 To publish a new GitHub Release automatically via GitHub Actions (`.github/workflows/release.yml`), tag a commit with a `v`-prefixed version and push the tag:
 
 ```powershell
-git tag v1.7.3
-git push origin v1.7.3
+git tag v1.7.4
+git push origin v1.7.4
 ```
 
 GitHub Actions builds a self-contained `win-x64` release bundle, computes its SHA-256 checksum, and creates the GitHub Release with `DeepLink-win-x64.zip` and `DeepLink-win-x64.zip.sha256` attached.

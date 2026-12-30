@@ -415,7 +415,7 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel Orientation="Vertical">
-                <TextBlock Text="✦ DeepLink v1.7.3"
+                <TextBlock Text="✦ DeepLink v1.7.4"
                            FontSize="20"
                            FontWeight="Bold"
                            Foreground="#F8FAFC" />
@@ -609,6 +609,7 @@
                     </StackPanel>
                     <ComboBox x:Name="MonitorCombo"
                               Style="{StaticResource DarkComboBox}"
+                              DisplayMemberPath="Label"
                               SelectionChanged="MonitorCombo_SelectionChanged" />
                 </StackPanel>
 

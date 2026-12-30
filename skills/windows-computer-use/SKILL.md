@@ -15,7 +15,7 @@ description: >-
   on their PC.
 ---
 
-# DeepLink v1.7.3: High-Speed Verified Windows Computer Use
+# DeepLink v1.7.4: High-Speed Verified Windows Computer Use
 
 You have direct visual Windows desktop control through the **DeepLink** MCP
 server (`desktop_*` tools) and its bundled fast executor subagent

@@ -225,7 +225,7 @@ internal static class P8CompatibilityAndPackagingTests
         string pluginId = pluginDoc.RootElement.GetProperty("name").GetString() ?? "";
         string pluginVer = pluginDoc.RootElement.GetProperty("version").GetString() ?? "";
         AssertEx.Equal("windows-computer-use", pluginId, "Plugin ID must remain windows-computer-use");
-        AssertEx.Equal("1.7.3", pluginVer, "Expected v1.7.3 release version");
+        AssertEx.Equal("1.7.4", pluginVer, "Expected v1.7.4 release version");
 
         string csprojRaw = File.ReadAllText(Path.Combine(root, "src", "GeminiDesktop", "GeminiDesktop.csproj"));
         string mcpRaw = File.ReadAllText(Path.Combine(root, "src", "GeminiDesktop", "Mcp", "McpStdioServer.cs"));
@@ -235,7 +235,14 @@ internal static class P8CompatibilityAndPackagingTests
         AssertEx.Contains($"<Version>{pluginVer}</Version>", csprojRaw, "csproj version must match plugin.json");
         AssertEx.Contains($"[\"version\"] = \"{pluginVer}\"", mcpRaw, "MCP serverInfo.version must match plugin.json");
         AssertEx.Contains($"class=\"version-pill\">v{pluginVer}<", docsRaw, "docs/index.html version pill must match plugin.json");
-        AssertEx.Contains("DeepLink v1.7.3", panelRaw, "ControlPanelWindow header version must display v1.7.3");
+        AssertEx.Contains("DeepLink v1.7.4", panelRaw, "ControlPanelWindow header version must display v1.7.4");
+        AssertEx.Contains("DisplayMemberPath=\"Label\"", panelRaw, "MonitorCombo must bind DisplayMemberPath=Label so MonitorInfoDto never shows raw type name");
+        AssertEx.Equal("Monitor 1 - 1920x1080", new MonitorInfoDto { Label = "Monitor 1 - 1920x1080" }.ToString(),
+            "MonitorInfoDto.ToString() must return Label");
+
+        string trayRaw = File.ReadAllText(Path.Combine(root, "src", "GeminiDesktop", "Host", "TrayHostApp.cs"));
+        AssertEx.Contains("Standard (fast && crisp)", trayRaw, "WinForms tray menu must escape ampersands as &&");
+        AssertEx.Contains("Instant Physical Takeover (Mouse && Keyboard)", trayRaw, "WinForms tray menu must escape ampersands as &&");
 
         return Task.CompletedTask;
     }
