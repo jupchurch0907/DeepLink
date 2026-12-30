@@ -68,6 +68,12 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Contains("--bench-p9", StringComparer.OrdinalIgnoreCase))
+        {
+            await P9LocalExecutionTests.RunBenchmarksAsync();
+            return 0;
+        }
+
         bool canaryFail = args.Contains("--canary-fail", StringComparer.OrdinalIgnoreCase);
 
         var tests = new List<(string Name, Func<Task> Run)>
@@ -85,6 +91,7 @@ internal static class Program
         tests.AddRange(P6EfficientObservationTests.GetTests());
         tests.AddRange(P7InteractionAndTurnsTests.GetTests());
         tests.AddRange(P8CompatibilityAndPackagingTests.GetTests());
+        tests.AddRange(P9LocalExecutionTests.GetTests());
 
         if (canaryFail)
         {

@@ -68,7 +68,9 @@ public sealed class SessionController : IDisposable
         long SessionGeneration,
         long MutationGeneration,
         bool IsMutating,
-        CancellationToken Token);
+        CancellationToken Token,
+        long? WallDeadlineTickMs = null,
+        Func<bool>? IsConnectionAlive = null);
 
     private sealed class SafetyAbortException : Exception
     {
@@ -99,9 +101,125 @@ public sealed class SessionController : IDisposable
 
     private ScopedChangesBaseline? _changesBaseline;
     private (string TaskPrefix, int StepNum, int TotalSteps)? _activeBatchHudContext;
+    private ResolvedTargetIdentity? _lastResolvedTargetIdentity;
+    private bool? _activeBatchOcrOverride;
+    private ScreenCaptureResult? _stepPrefetchedUiSnapshot;
+    private ScreenCaptureResult? _lastBatchVerifiedUiSnapshot;
+    private long _screenMutationVersion;
+    private long _lastImageSessionId;
+    private long _lastImageMutationVersion;
+    private (int Index, int X, int Y, int W, int H)? _lastImageMonitorGeometry;
+    private long _lastImageWindowHandle;
+
+    private sealed record BatchObservationPlan(
+        bool ScreenshotAfter,
+        bool IncludeImage,
+        bool ChangesOnly,
+        bool? ExplicitOcr,
+        bool OcrPermitted,
+        bool NeedsPreBatchVisualBaseline,
+        bool NeedsPreBatchOcrSnapshot,
+        bool NeedsPostBatchOcr,
+        bool NeedsTrailingVisualSettle,
+        bool IsUiaOnlyBatch);
+
+    private bool IsOcrPermitted(bool? explicitOverride = null) =>
+        (explicitOverride ?? _activeBatchOcrOverride ?? true) && EnableNativeOcr && _inspection.NativeOcrAvailable;
+
+    private ScreenCaptureResult ConsumePrefetchedOrCaptureUi(MonitorInfoDto mon)
+    {
+        var pref = _stepPrefetchedUiSnapshot;
+        _stepPrefetchedUiSnapshot = null;
+        if (pref != null && pref.Monitor.Index == mon.Index)
+            return pref;
+        return _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+    }
+
+    private void RegisterImageCapture(ScreenCaptureResult cap, MonitorInfoDto mon, bool registerUiIds)
+    {
+        if (registerUiIds)
+            RegisterUiSnapshotGeneration(cap, mon);
+        else
+            InvalidateActiveGeneration(clearImageTransform: false);
+
+        _lastImageCapture = cap;
+        _lastImageSessionId = _currentSessionId;
+        _lastImageMutationVersion = _screenMutationVersion;
+        _lastImageMonitorGeometry = (mon.Index, mon.X, mon.Y, mon.Width, mon.Height);
+        _lastImageWindowHandle = cap.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle();
+    }
+
+    private bool IsLastImageValidForCurrentScope(MonitorInfoDto mon)
+    {
+        if (_lastImageCapture == null)
+            return false;
+        var curGeom = (mon.Index, mon.X, mon.Y, mon.Width, mon.Height);
+        if (_lastImageSessionId != _currentSessionId || _lastImageMonitorGeometry != curGeom)
+            return false;
+        if (_lastImageCapture.IsCropped)
+        {
+            if (_lastImageMutationVersion != _screenMutationVersion)
+                return false;
+            long curFg = _inspection.GetForegroundWindowHandle();
+            if (_lastImageWindowHandle != 0 && curFg != 0 && curFg != _lastImageWindowHandle)
+                return false;
+        }
+        return true;
+    }
+
+    private enum TargetRelocationStatus
+    {
+        Matched,
+        Missing,
+        Ambiguous,
+        Stale,
+        ScopeChanged
+    }
+
+    private sealed record AnchorEvidence(
+        string Source,
+        string QueryText,
+        long WindowHandle,
+        int ScreenX,
+        int ScreenY,
+        int ScreenW,
+        int ScreenH,
+        string? ControlType = null,
+        string? Name = null,
+        string? AutomationId = null,
+        string? RuntimeId = null)
+    {
+        public int CenterScreenX => ScreenX + ScreenW / 2;
+        public int CenterScreenY => ScreenY + ScreenH / 2;
+        public (int ScreenX, int ScreenY, int ScreenW, int ScreenH) Rect => (ScreenX, ScreenY, ScreenW, ScreenH);
+    }
+
+    private sealed record ResolvedTargetIdentity(
+        long SessionId,
+        int MonitorIndex,
+        long OwningWindowHandle,
+        Win32.RECT? OwningWindowBounds,
+        UiElementInfo Element,
+        string? RequestedName,
+        string? RequestedAutomationId,
+        string? RequestedControlType,
+        string? RequestedNearText,
+        (int ScreenX, int ScreenY, int ScreenW, int ScreenH)? OriginalAnchorRect,
+        bool SiblingsSharedLabel,
+        bool UsedExplicitMatchIndex,
+        int? ExplicitMatchIndex,
+        AnchorEvidence? PreDispatchAnchor = null)
+    {
+        public bool HasStrongUniqueIdentity =>
+            !string.IsNullOrWhiteSpace(Element.AutomationId) ||
+            !string.IsNullOrWhiteSpace(Element.RuntimeId);
+    }
 
     private readonly NextStepTargetPredictor _predictor = new();
+    private bool _stepUsedPredictionHint;
     private long _lastBrokerObservedGen;
+    public bool EnableNextStepPrediction { get; set; } = true;
+    public NextStepTargetPredictor Predictor => _predictor;
     // P1: Monotonic session/generation tracking & non-recycled element_id registry
     private long _currentSessionId = 1;
     private long _currentGeneration;
@@ -163,8 +281,8 @@ public sealed class SessionController : IDisposable
             }
             SaveAndNotifySettings();
             Log("SAFETY", value
-                ? "Physical Mouse Takeover ENABLED — moving/clicking your mouse pauses DeepLink immediately."
-                : "Physical Mouse Takeover DISABLED — use ESC to stop.");
+                ? "Physical Mouse Takeover ENABLED: moving/clicking your mouse pauses DeepLink immediately."
+                : "Physical Mouse Takeover DISABLED: use ESC to stop.");
         }
     }
 
@@ -208,8 +326,8 @@ public sealed class SessionController : IDisposable
             }
             SaveAndNotifySettings();
             Log("SAFETY", value
-                ? "Read-Only Observer Mode ENABLED — all clicks, keys, and app launches are locked."
-                : "Read-Only Observer Mode DISABLED — interactive control allowed.");
+                ? "Read-Only Observer Mode ENABLED: all clicks, keys, and app launches are locked."
+                : "Read-Only Observer Mode DISABLED: interactive control allowed.");
             if (State == SessionState.Active)
             {
                 var mon = GetCurrentMonitor();
@@ -353,7 +471,7 @@ public sealed class SessionController : IDisposable
         if (State == SessionState.Active) return;
         var mon = GetCurrentMonitor();
         Log("FRAME", $"Previewing glowing frame & custom cursor on Monitor {mon.Index}");
-        _overlay.ActivateSingleMonitor(mon, "Frame Preview — DeepLink will work inside this monitor", readOnlyObserver: ReadOnlyObserverMode);
+        _overlay.ActivateSingleMonitor(mon, "Frame Preview: DeepLink will work inside this monitor", readOnlyObserver: ReadOnlyObserverMode);
         await Task.Delay(durationMs);
         if (State != SessionState.Active)
             _overlay.DeactivateAll();
@@ -444,7 +562,7 @@ public sealed class SessionController : IDisposable
         _input.SetHighResolutionTiming(false);
         _input.RestoreSystemCursors();
         _input.ReleaseAllStuckInputs();
-        _overlay.ShowPausedForUser(mon, $"{reason} — Your Turn");
+        _overlay.ShowPausedForUser(mon, $"{reason} (Your Turn)");
         Log("TAKEOVER", $"Yielded control to user ({reason}) on Monitor {mon.Index}.");
         StateChanged?.Invoke(SessionState.PausedForUser, mon);
     }
@@ -534,6 +652,21 @@ public sealed class SessionController : IDisposable
             HandleClientDisconnected(clientId);
     }
 
+    public void CancelClientInFlightRequests(string clientId)
+    {
+        if (string.IsNullOrWhiteSpace(clientId)) return;
+        lock (_stateLock)
+        {
+            foreach (var entry in _requestLedger.Values)
+            {
+                if (entry.IsInFlight && string.Equals(entry.ClientId, clientId, StringComparison.Ordinal))
+                {
+                    try { entry.RequestCts.Cancel(); } catch { }
+                }
+            }
+        }
+    }
+
     public void HandleClientDisconnected(string clientId)
     {
         if (string.IsNullOrWhiteSpace(clientId)) return;
@@ -558,8 +691,8 @@ public sealed class SessionController : IDisposable
                 _clientDisconnectedStop = true;
                 CancelActiveTokensLocked();
 
-                // Release active/non-safety-locked session on owner disconnect, while preserving ESC / physical takeover locks!
-                if (_state != SessionState.AbortedByEsc && !_pausedByUserTakeover)
+                // Release active/non-safety-locked session on owner disconnect, while preserving ESC, physical takeover, AND credential handoff pauses across reconnects!
+                if (_state != SessionState.AbortedByEsc && !_pausedByUserTakeover && !_pausedForCredentialHandoff)
                 {
                     _hooks.EscArmed = false;
                     _hooks.TakeoverArmed = false;
@@ -571,9 +704,9 @@ public sealed class SessionController : IDisposable
                     InvalidateActiveGeneration(clearImageTransform: true);
                     deactivatedMon = GetCurrentMonitor();
                 }
-                else if (_pausedByUserTakeover)
+                else if (_pausedByUserTakeover || _pausedForCredentialHandoff)
                 {
-                    // Even if the original client disconnected, physical takeover remains latched across reconnects!
+                    // Even if the original client disconnected, physical takeover and credential handoff pauses remain latched across reconnects!
                     _sessionOwnerClientId = null;
                 }
             }
@@ -653,7 +786,10 @@ public sealed class SessionController : IDisposable
         return false;
     }
 
-    public async Task<IpcResponse> HandleCommandAsync(IpcRequest req)
+    public async Task<IpcResponse> HandleCommandAsync(
+        IpcRequest req,
+        CancellationToken externalCt = default,
+        Func<bool>? isConnectionAlive = null)
     {
         string cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
         string callerId = string.IsNullOrWhiteSpace(req.ClientId) ? "local-default" : req.ClientId!;
@@ -737,7 +873,18 @@ public sealed class SessionController : IDisposable
                 return StampResponse(await inFlightTask, reqId);
         }
 
-        CancellationToken reqCt = ledgerEntry?.RequestCts.Token ?? CancellationToken.None;
+        int? hostTimeoutMs = req.TimeoutMs is > 0 ? Math.Clamp(req.TimeoutMs.Value, 50, 300_000) : null;
+        long? wallDeadlineTickMs = hostTimeoutMs.HasValue ? Environment.TickCount64 + hostTimeoutMs.Value : null;
+
+        using var timeoutCts = new CancellationTokenSource();
+        if (hostTimeoutMs.HasValue)
+            timeoutCts.CancelAfter(hostTimeoutMs.Value);
+
+        var linkedTokens = new List<CancellationToken>(3) { timeoutCts.Token };
+        if (externalCt.CanBeCanceled) linkedTokens.Add(externalCt);
+        if (ledgerEntry != null) linkedTokens.Add(ledgerEntry.RequestCts.Token);
+        using var combinedReqCts = CancellationTokenSource.CreateLinkedTokenSource(linkedTokens.ToArray());
+        CancellationToken reqCt = combinedReqCts.Token;
         IpcResponse finalResp;
 
         try
@@ -750,20 +897,20 @@ public sealed class SessionController : IDisposable
                 "start_session" => await HandleStartSessionAsync(args, callerId, reqCt),
                 "pause_for_user" => await HandlePauseForUserAsync(args, callerId),
                 "end_session" => await HandleEndSessionAsync(callerId),
-                "see_screen" => await DispatchSeeScreenCommandAsync(args, callerId, reqId, reqCt),
-                "read_ui" => await RunGuardedAsync("Scanning UI tree…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleReadUiAsync(ct)),
-                "read_text" => await RunGuardedAsync("Reading screen text (OCR)…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleReadTextAsync(ct)),
-                "wait_for" => await RunGuardedAsync("Waiting for UI…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleWaitForAsync(args, ct)),
-                "click" => await RunGuardedAsync("Clicking…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleClickAsync(args, ct), recordClickMarker: true)),
-                "move_or_drag" => await RunGuardedAsync("Moving cursor…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleMoveOrDragAsync(args, ct), recordClickMarker: false)),
-                "scroll" => await RunGuardedAsync("Scrolling…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleScrollAsync(args, ct), recordClickMarker: false)),
-                "type" => await RunGuardedAsync("Typing text…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleTypeAsync(args, ct), recordClickMarker: false)),
-                "press_keys" => await RunGuardedAsync("Pressing keys…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandlePressKeysAsync(args, ct), recordClickMarker: false)),
-                "run_actions" => await RunGuardedAsync("Running action batch…", isMutating: isMutating, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleRunActionsAsync(args, ct)),
-                "windows" => await RunGuardedAsync("Managing windows…", isMutating: isMutating, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleWindowsAsync(args, ct), recordClickMarker: false)),
-                "launch_app" => await RunGuardedAsync("Launching app…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleLaunchAppAsync(args, ct), recordClickMarker: false)),
-                "clipboard" => await RunGuardedAsync("Accessing clipboard…", isMutating: isMutating, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleClipboardAsync(args, ct)),
-                "highlight" => await RunGuardedAsync("Highlighting screen…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleHighlightAsync(args, ct)),
+                "see_screen" => await DispatchSeeScreenCommandAsync(args, callerId, reqId, reqCt, wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "read_ui" => await RunGuardedAsync("Scanning UI tree…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleReadUiAsync(ct), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "read_text" => await RunGuardedAsync("Reading screen text (OCR)…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleReadTextAsync(ct), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "wait_for" => await RunGuardedAsync("Waiting for UI…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleWaitForAsync(args, ct), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "click" => await RunGuardedAsync("Clicking…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleClickAsync(args, ct), recordClickMarker: true), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "move_or_drag" => await RunGuardedAsync("Moving cursor…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleMoveOrDragAsync(args, ct), recordClickMarker: false), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "scroll" => await RunGuardedAsync("Scrolling…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleScrollAsync(args, ct), recordClickMarker: false), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "type" => await RunGuardedAsync("Typing text…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleTypeAsync(args, ct, evaluateExpect: true), recordClickMarker: false), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "press_keys" => await RunGuardedAsync("Pressing keys…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandlePressKeysAsync(args, ct), recordClickMarker: false), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "run_actions" => await RunGuardedAsync("Running action batch…", isMutating: isMutating, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleRunActionsAsync(args, ct), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "windows" => await RunGuardedAsync("Managing windows…", isMutating: isMutating, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleWindowsAsync(args, ct), recordClickMarker: false), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "launch_app" => await RunGuardedAsync("Launching app…", isMutating: true, allMonitorsScan: false, callerId, reqId, reqCt, ct => WithOptionalSeeAfterAsync(args, ct, () => HandleLaunchAppAsync(args, ct), recordClickMarker: false), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "clipboard" => await RunGuardedAsync("Accessing clipboard…", isMutating: isMutating, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleClipboardAsync(args, ct), wallDeadlineTickMs, externalCt, isConnectionAlive),
+                "highlight" => await RunGuardedAsync("Highlighting screen…", isMutating: false, allMonitorsScan: false, callerId, reqId, reqCt, ct => HandleHighlightAsync(args, ct), wallDeadlineTickMs, externalCt, isConnectionAlive),
                 _ => ErrorResponse($"Unknown command: '{cmd}'.")
             };
         }
@@ -773,7 +920,7 @@ public sealed class SessionController : IDisposable
         }
         catch (OperationCanceledException)
         {
-            finalResp = BuildCancellationResponse(reqCt);
+            finalResp = BuildCancellationResponse(reqCt, wallDeadlineTickMs, externalCt.IsCancellationRequested || (isConnectionAlive != null && !isConnectionAlive()));
         }
         catch (Exception ex)
         {
@@ -813,7 +960,14 @@ public sealed class SessionController : IDisposable
         return stamped;
     }
 
-    private Task<IpcResponse> DispatchSeeScreenCommandAsync(JsonElement? args, string callerId, string? reqId, CancellationToken reqCt)
+    private Task<IpcResponse> DispatchSeeScreenCommandAsync(
+        JsonElement? args,
+        string callerId,
+        string? reqId,
+        CancellationToken reqCt,
+        long? wallDeadlineTickMs,
+        CancellationToken externalCt,
+        Func<bool>? isConnectionAlive = null)
     {
         bool allMon = GetBool(args, "all_monitors") ?? false;
         return RunGuardedAsync(
@@ -823,7 +977,10 @@ public sealed class SessionController : IDisposable
             callerId,
             reqId,
             reqCt,
-            ct => HandleSeeScreenAsync(args, ct, skipWaitStable: false, lastClickMarker: null, isFollowUpCapture: false));
+            ct => HandleSeeScreenAsync(args, ct, skipWaitStable: false, lastClickMarker: null, isFollowUpCapture: false),
+            wallDeadlineTickMs,
+            externalCt,
+            isConnectionAlive);
     }
 
     private IpcResponse HandleCancelRequestControl(string callerId, string? targetRequestId)
@@ -908,7 +1065,10 @@ public sealed class SessionController : IDisposable
         return resp;
     }
 
-    private IpcResponse BuildCancellationResponse(CancellationToken reqCt)
+    private IpcResponse BuildCancellationResponse(
+        CancellationToken reqCt,
+        long? wallDeadlineTickMs = null,
+        bool externalDisconnected = false)
     {
         int syncCode = Volatile.Read(ref _syncStopSignal);
         if (syncCode == 2) return AbortedResponse();
@@ -924,10 +1084,12 @@ public sealed class SessionController : IDisposable
                 return CredentialHandoffPausedResponse();
             if (ReadOnlyObserverMode)
                 return ObserverBlockedResponse();
+            if (wallDeadlineTickMs.HasValue && Environment.TickCount64 >= wallDeadlineTickMs.Value)
+                return ErrorResponse("REQUEST_TIMEOUT: Operation exceeded host deadline and was cancelled.");
+            if (externalDisconnected || _clientDisconnectedStop)
+                return ErrorResponse("CLIENT_DISCONNECTED: Session owner disconnected; active work halted.");
             if (reqCt.IsCancellationRequested)
                 return ErrorResponse("REQUEST_CANCELLED: Operation cancelled by client.");
-            if (_clientDisconnectedStop)
-                return ErrorResponse("CLIENT_DISCONNECTED: Session owner disconnected; active work halted.");
             return ErrorResponse("SESSION_STOPPED: Operation cancelled due to session pause or end.");
         }
     }
@@ -965,6 +1127,10 @@ public sealed class SessionController : IDisposable
             throw new SafetyAbortException(TakeoverPausedResponse());
 
         var scope = _currentScope.Value;
+        if (scope?.WallDeadlineTickMs is long wallDeadline && Environment.TickCount64 >= wallDeadline)
+            throw new SafetyAbortException(ErrorResponse("REQUEST_TIMEOUT: Request deadline expired on host; aborted before further work."));
+        if (scope?.IsConnectionAlive != null && !scope.IsConnectionAlive())
+            throw new SafetyAbortException(ErrorResponse("CLIENT_DISCONNECTED: Client pipe disconnected before dispatch; aborted without side effects."));
         scope?.Token.ThrowIfCancellationRequested();
 
         lock (_stateLock)
@@ -1005,30 +1171,42 @@ public sealed class SessionController : IDisposable
         bool recordClickMarker)
     {
         bool seeAfter = GetBool(args, "see_after") ?? false;
+        bool includeImage = GetBool(args, "include_image") ?? true;
         bool changesOnly = seeAfter && (GetBool(args, "changes_only") ?? false);
+        bool? explicitOcr = GetBool(args, "ocr");
+        bool allowOcr = IsOcrPermitted(explicitOcr);
+        int? explicitSettle = GetInt(args, "settle_ms");
+        bool? explicitWaitStable = GetBool(args, "wait_stable");
+        bool needBaseline = seeAfter && (includeImage || explicitWaitStable == true || (explicitWaitStable == null && !explicitSettle.HasValue));
+
         var preMon = GetCurrentMonitor();
-        SettleBaseline? baseline = seeAfter ? _inspection.CaptureSettleBaseline(preMon) : null;
+        SettleBaseline? baseline = needBaseline ? _inspection.CaptureSettleBaseline(preMon) : null;
         ScreenCaptureResult? preUi = changesOnly
             ? _inspection.CaptureUiOnly(preMon, 1280, SpeedProfile, startingElementId: 1)
             : null;
-        List<OcrLineInfo> preOcr = (changesOnly && EnableNativeOcr && _inspection.NativeOcrAvailable)
-            ? (await _inspection.CaptureOcrOnlyAsync(preMon, ct)).Lines
-            : new List<OcrLineInfo>();
+        List<OcrLineInfo> preOcr = new();
+        if (changesOnly && allowOcr)
+        {
+            var preOcrRes = await _inspection.CaptureOcrOnlyAsync(preMon, ct);
+            if (preOcrRes.Completeness == OcrCompleteness.Complete)
+                preOcr = preOcrRes.Lines;
+        }
 
         if (!recordClickMarker)
             _lastClickScreenPoint = null;
 
         var res = await innerAction();
+        var verifiedAfter = _lastBatchVerifiedUiSnapshot;
         InvalidateLiveCachesAfterMutation();
 
         if (!res.Ok) return res;
         if (!seeAfter) return res;
 
-        int? explicitSettle = GetInt(args, "settle_ms");
-        bool waitStable = GetBool(args, "wait_stable") ?? !explicitSettle.HasValue;
+        bool waitStable = explicitWaitStable ?? !explicitSettle.HasValue;
 
         if (waitStable)
         {
+            verifiedAfter = null;
             int minWait = explicitSettle.HasValue
                 ? Math.Clamp(explicitSettle.Value, 20, 1500)
                 : (SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 45);
@@ -1040,24 +1218,28 @@ public sealed class SessionController : IDisposable
         {
             int settleMs = explicitSettle ?? (SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 55);
             if (settleMs > 0)
+            {
+                verifiedAfter = null;
                 await _clock.DelayAsync(Math.Clamp(settleMs, 15, 4000), ct);
+            }
         }
 
-        bool includeImage = GetBool(args, "include_image") ?? true;
         if (changesOnly && !includeImage)
         {
-            string diffText = await BuildCompactChangesOnlySummaryAsync(GetCurrentMonitor(), preUi, preOcr, ct);
+            string diffText = await BuildCompactChangesOnlySummaryAsync(
+                GetCurrentMonitor(), preUi, preOcr, allowOcr, verifiedAfter, ct);
             return OkResponse($"{res.Text}\n---\n{diffText}".TrimEnd());
         }
 
-        // skipWaitStable: true fixes the double visual-settle bug when caller passed wait_stable: true!
-        var screen = await HandleSeeScreenAsync(args, ct, skipWaitStable: true, lastClickMarker: recordClickMarker ? _lastClickScreenPoint : null, isFollowUpCapture: true);
-        if (changesOnly && screen.Ok)
-        {
-            string diffText = await BuildCompactChangesOnlySummaryAsync(GetCurrentMonitor(), preUi, preOcr, ct);
-            screen.Text = $"{res.Text}\n---\n{diffText}";
-        }
-        else if (screen.Ok)
+        // Single final observation builds image + annotations + IDs + optional compact diff together!
+        var screen = await HandleSeeScreenAsync(
+            args,
+            ct,
+            skipWaitStable: true,
+            lastClickMarker: recordClickMarker ? _lastClickScreenPoint : null,
+            isFollowUpCapture: true,
+            followUpChangesOnlyBaseline: changesOnly ? (preUi, preOcr) : null);
+        if (screen.Ok)
         {
             screen.Text = $"{res.Text}\n---\n{screen.Text}";
         }
@@ -1066,6 +1248,11 @@ public sealed class SessionController : IDisposable
 
     private void InvalidateLiveCachesAfterMutation()
     {
+        _screenMutationVersion++;
+        _lastBatchVerifiedUiSnapshot = null;
+        _stepPrefetchedUiSnapshot = null;
+        _stepUsedPredictionHint = false;
+        _predictor.Clear();
         InvalidateActiveGeneration(clearImageTransform: false);
     }
 
@@ -1078,7 +1265,15 @@ public sealed class SessionController : IDisposable
         _lastOcrCaptureMs = -100_000;
         if (clearImageTransform)
         {
-            _lastImageCapture = null;
+            if (_lastImageCapture != null && _lastImageCapture.IsCropped)
+            {
+                // Retain stale crop marker so follow-up crop coordinates are rejected as TARGET_STALE rather than falling back to raw monitor coords!
+                _lastImageSessionId = -1;
+            }
+            else
+            {
+                _lastImageCapture = null;
+            }
             _changesBaseline = null;
         }
     }
@@ -1370,7 +1565,10 @@ public sealed class SessionController : IDisposable
         string callerId,
         string? requestId,
         CancellationToken requestCt,
-        Func<CancellationToken, Task<IpcResponse>> action)
+        Func<CancellationToken, Task<IpcResponse>> action,
+        long? wallDeadlineTickMs = null,
+        CancellationToken externalCt = default,
+        Func<bool>? isConnectionAlive = null)
     {
         // Pre-lock authorization & queue cancellation token setup
         CancellationTokenSource? preLockLinkedCts = null;
@@ -1418,7 +1616,7 @@ public sealed class SessionController : IDisposable
         catch (OperationCanceledException)
         {
             preLockLinkedCts.Dispose();
-            return BuildCancellationResponse(requestCt);
+            return BuildCancellationResponse(requestCt, wallDeadlineTickMs, externalCt.IsCancellationRequested);
         }
         finally
         {
@@ -1517,7 +1715,7 @@ public sealed class SessionController : IDisposable
 
             _input.SetHighResolutionTiming(true);
 
-            var scope = new ExecutionScope(callerId, requestId, expectedSessionGen, expectedMutationGen, isMutating, execLinkedCts.Token);
+            var scope = new ExecutionScope(callerId, requestId, expectedSessionGen, expectedMutationGen, isMutating, execLinkedCts.Token, wallDeadlineTickMs, isConnectionAlive);
             _currentScope.Value = scope;
 
             EnsureSideEffectAuthorized(requireWrite: isMutating);
@@ -1531,7 +1729,7 @@ public sealed class SessionController : IDisposable
         }
         catch (OperationCanceledException)
         {
-            return BuildCancellationResponse(requestCt);
+            return BuildCancellationResponse(requestCt, wallDeadlineTickMs, externalCt.IsCancellationRequested || (isConnectionAlive != null && !isConnectionAlive()));
         }
         finally
         {
@@ -1553,7 +1751,7 @@ public sealed class SessionController : IDisposable
         var cap = await Task.Run(() => _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startId), ct);
         sw.Stop();
 
-        // Update UI capture ONLY — preserves _lastImageCapture scale/crop for subsequent pixel coordinates!
+        // Update UI capture ONLY so _lastImageCapture scale/crop is preserved for subsequent pixel coordinates!
         RegisterUiSnapshotGeneration(cap, mon);
 
         Log("UI", $"Fast {_inspection.UiaBackendName} scan on Monitor {mon.Index}: {cap.Elements.Count} elements in {sw.ElapsedMilliseconds}ms");
@@ -1566,7 +1764,12 @@ public sealed class SessionController : IDisposable
         if (!_inspection.NativeOcrAvailable)
             return ErrorResponse("Windows Native OCR (Windows.Media.Ocr) is not available on this system.");
 
-        var (lines, ocrMs, backend) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+        var (lines, ocrMs, backend, completeness) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+        if (completeness != OcrCompleteness.Complete)
+        {
+            Log("OCR", $"Zero-image OCR failed on Monitor {mon.Index} ({backend}, status={completeness})");
+            return ErrorResponse($"OCR_FAILED: Windows Native OCR did not complete cleanly on Monitor {mon.Index} (backend={backend}, status={completeness}).");
+        }
         _lastOcrLines = lines;
         _lastOcrMonitorIndex = mon.Index;
         _lastOcrCaptureMs = _clock.ElapsedMs;
@@ -1678,7 +1881,7 @@ public sealed class SessionController : IDisposable
             return (false, "INVALID_WAIT_CONDITION: Specify at least one of window_title, process_name, element_name, automation_id, control_type, text, or visual_change=true.");
         }
 
-        if (hasTextCond && (!_inspection.NativeOcrAvailable || !EnableNativeOcr))
+        if (hasTextCond && !IsOcrPermitted())
         {
             return (false, "OCR_UNAVAILABLE: Windows Native OCR is disabled or unavailable; cannot satisfy text wait.");
         }
@@ -1698,13 +1901,15 @@ public sealed class SessionController : IDisposable
             var (changed, visElapsed) = await _inspection.WaitForExplicitVisualChangeAsync(
                 mon, remainingBudget, _clock, ct, baseline, SpeedProfile);
 
-            if (!changed)
+            if (!changed || _clock.ElapsedMs > deadlineMs)
             {
-                return (false, $"WAIT_TIMEOUT: No visual change detected within {visElapsed}ms (timeout {timeoutMs}ms waiting for {desc}).");
+                return (false, $"WAIT_TIMEOUT: No visual change detected within {Math.Max(visElapsed, (int)(_clock.ElapsedMs - startMs))}ms (timeout {timeoutMs}ms waiting for {desc}).");
             }
 
             if (!hasWindowCond && !hasElementCond && !hasTextCond)
             {
+                ct.ThrowIfCancellationRequested();
+                EnsureSideEffectAuthorized(requireWrite: false);
                 return (true, $"Visual update settled in {visElapsed}ms.");
             }
         }
@@ -1719,19 +1924,27 @@ public sealed class SessionController : IDisposable
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            EnsureSideEffectAuthorized(requireWrite: false);
+
+            if (_clock.ElapsedMs > deadlineMs)
+                break;
 
             var (satisfied, matchMsg) = await TryEvaluateSemanticWaitOnceAsync(
                 mon, windowTitle, processName, elementName, automationId, controlType,
                 textQuery, nearText, hasWindowCond, hasElementCond, hasTextCond, startMs, ct);
 
-            if (satisfied)
+            ct.ThrowIfCancellationRequested();
+            EnsureSideEffectAuthorized(requireWrite: false);
+
+            if (satisfied && _clock.ElapsedMs <= deadlineMs)
                 return (true, matchMsg);
 
             long remainingMs = deadlineMs - _clock.ElapsedMs;
             if (remainingMs <= 0)
                 break;
 
-            await uiaSub.WaitForSignalOrPollSliceAsync(_clock, (int)Math.Min(pollMs, remainingMs), ct);
+            await CoalescedChangeSubscription.WaitForAnySignalOrPollSliceAsync(
+                _clock, uiaSub, dispScope, (int)Math.Min(pollMs, remainingMs), ct);
         }
 
         return (false, $"WAIT_TIMEOUT: Timed out after {_clock.ElapsedMs - startMs}ms waiting for {desc}.");
@@ -1819,13 +2032,19 @@ public sealed class SessionController : IDisposable
         foreach (var inspectMon in monitorsToInspect)
         {
             bool needUi = hasElementCond || !string.IsNullOrWhiteSpace(nearText);
-            bool needOcr = hasTextCond || (!string.IsNullOrWhiteSpace(nearText) && EnableNativeOcr && _inspection.NativeOcrAvailable);
-
             ScreenCaptureResult? ui = needUi
                 ? _inspection.CaptureUiOnly(inspectMon, 1280, SpeedProfile, startingElementId: 1)
                 : null;
 
+            bool needOcr = hasTextCond;
+            if (!needOcr && !string.IsNullOrWhiteSpace(nearText) && IsOcrPermitted())
+            {
+                var uiaAnchors = CollectScopedAnchors(ui?.Elements ?? (IReadOnlyList<UiElementInfo>)Array.Empty<UiElementInfo>(), Array.Empty<OcrLineInfo>(), nearText!, null, null);
+                needOcr = uiaAnchors.Count == 0;
+            }
+
             List<OcrLineInfo> ocrLines = new();
+            bool ocrCanCache = false;
             if (needOcr)
             {
                 var delta = _inspection.ObservationBroker.ReadChangesSince(inspectMon, _lastBrokerObservedGen);
@@ -1839,7 +2058,16 @@ public sealed class SessionController : IDisposable
                 }
 
                 var ocrRes = await _inspection.CaptureOcrRegionOrFullAsync(inspectMon, delta.UnionDirtyRect, roiAccept, ct);
-                ocrLines = ocrRes.Lines;
+                if (ocrRes.Completeness is OcrCompleteness.Failed or OcrCompleteness.Unavailable)
+                {
+                    if (hasTextCond)
+                        continue;
+                }
+                else
+                {
+                    ocrLines = ocrRes.Lines;
+                    ocrCanCache = ocrRes.Completeness is OcrCompleteness.Complete or OcrCompleteness.Partial;
+                }
             }
 
             var scopes = new List<(long? Handle, Win32.RECT? Bounds, WindowInfoDto? Win)>();
@@ -1931,7 +2159,7 @@ public sealed class SessionController : IDisposable
                     RegisterUiSnapshotGeneration(ui, inspectMon);
                 }
 
-                if (needOcr && inspectMon.Index == framedMon.Index)
+                if (needOcr && ocrCanCache && inspectMon.Index == framedMon.Index)
                 {
                     _lastOcrLines = ocrLines;
                     _lastOcrMonitorIndex = inspectMon.Index;
@@ -1962,42 +2190,238 @@ public sealed class SessionController : IDisposable
         Bottom = w.Y + w.Height
     };
 
+    private static bool IsExcludedTargetUiaAnchor(UiElementInfo candidate, UiElementInfo excludeTarget)
+    {
+        if (ReferenceEquals(candidate, excludeTarget))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(excludeTarget.RuntimeId) &&
+            string.Equals(candidate.RuntimeId, excludeTarget.RuntimeId, StringComparison.Ordinal))
+            return true;
+
+        bool sameWindow = excludeTarget.WindowHandle == 0 ||
+                          candidate.WindowHandle == 0 ||
+                          candidate.WindowHandle == excludeTarget.WindowHandle;
+        if (!sameWindow)
+            return false;
+
+        int ix = Math.Max(0, Math.Min(candidate.ScreenX + candidate.ScreenW, excludeTarget.ScreenX + excludeTarget.ScreenW + 4) -
+                             Math.Max(candidate.ScreenX, excludeTarget.ScreenX - 4));
+        int iy = Math.Max(0, Math.Min(candidate.ScreenY + candidate.ScreenH, excludeTarget.ScreenY + excludeTarget.ScreenH + 4) -
+                             Math.Max(candidate.ScreenY, excludeTarget.ScreenY - 4));
+        bool overlaps = ix > 0 && iy > 0;
+
+        // Exclude the target control itself (including an identical-signature replacement at overlapping bounds)
+        if (overlaps && ElementsHaveCompatibleIdentity(excludeTarget, candidate))
+            return true;
+
+        // Exclude inner sub-labels contained inside the target control's own bounds (while keeping outer row/ListItem containers!)
+        bool containedInsideTarget =
+            candidate.ScreenX >= excludeTarget.ScreenX - 4 &&
+            candidate.ScreenY >= excludeTarget.ScreenY - 4 &&
+            candidate.ScreenX + candidate.ScreenW <= excludeTarget.ScreenX + excludeTarget.ScreenW + 4 &&
+            candidate.ScreenY + candidate.ScreenH <= excludeTarget.ScreenY + excludeTarget.ScreenH + 4;
+        return containedInsideTarget;
+    }
+
+    private static bool IsExcludedTargetOcrAnchor(OcrPhraseSpan ph, UiElementInfo excludeTarget)
+    {
+        int tLeft = excludeTarget.ScreenX - 4;
+        int tTop = excludeTarget.ScreenY - 4;
+        int tRight = excludeTarget.ScreenX + excludeTarget.ScreenW + 4;
+        int tBottom = excludeTarget.ScreenY + excludeTarget.ScreenH + 4;
+
+        bool centerInside = ph.CenterScreenX >= tLeft && ph.CenterScreenX <= tRight &&
+                            ph.CenterScreenY >= tTop && ph.CenterScreenY <= tBottom;
+        if (centerInside)
+            return true;
+
+        int ix = Math.Max(0, Math.Min(ph.ScreenX + ph.ScreenW, tRight) - Math.Max(ph.ScreenX, tLeft));
+        int iy = Math.Max(0, Math.Min(ph.ScreenY + ph.ScreenH, tBottom) - Math.Max(ph.ScreenY, tTop));
+        long interArea = (long)ix * iy;
+        long phArea = Math.Max(1L, (long)ph.ScreenW * ph.ScreenH);
+        return interArea * 2 >= phArea;
+    }
+
+    private static bool AnchorMatchesPreDispatch(AnchorEvidence pre, AnchorEvidence live)
+    {
+        if (!string.Equals(pre.Source, live.Source, StringComparison.Ordinal))
+            return false;
+
+        if (pre.WindowHandle != 0 && live.WindowHandle != 0 && pre.WindowHandle != live.WindowHandle)
+            return false;
+
+        if (string.Equals(pre.Source, "UIA", StringComparison.Ordinal))
+        {
+            if (!string.Equals(pre.ControlType, live.ControlType, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (TargetResolutionEngine.NormalizeSemanticLabel(pre.Name) != TargetResolutionEngine.NormalizeSemanticLabel(live.Name))
+                return false;
+            if (TargetResolutionEngine.NormalizeSemanticLabel(pre.AutomationId) != TargetResolutionEngine.NormalizeSemanticLabel(live.AutomationId))
+                return false;
+            if (!string.IsNullOrWhiteSpace(pre.RuntimeId) || !string.IsNullOrWhiteSpace(live.RuntimeId))
+            {
+                if (!string.Equals(pre.RuntimeId, live.RuntimeId, StringComparison.Ordinal))
+                    return false;
+            }
+        }
+
+        return Math.Abs(live.ScreenX - pre.ScreenX) <= 16 &&
+               Math.Abs(live.ScreenY - pre.ScreenY) <= 16;
+    }
+
+    private static List<AnchorEvidence> CollectScopedAnchorEvidence(
+        IReadOnlyList<UiElementInfo> uia,
+        IReadOnlyList<OcrLineInfo> ocr,
+        string nearText,
+        long? requiredHandle,
+        Win32.RECT? bounds,
+        UiElementInfo? excludeTarget = null)
+    {
+        var raw = new List<AnchorEvidence>();
+
+        foreach (var el in TargetResolutionEngine.FindStrictUiaMatches(uia, nearText, null, null, requiredHandle, bounds, matchElementValue: true))
+        {
+            if (excludeTarget != null && IsExcludedTargetUiaAnchor(el, excludeTarget))
+                continue;
+
+            raw.Add(new AnchorEvidence(
+                Source: "UIA",
+                QueryText: nearText,
+                WindowHandle: el.WindowHandle != 0 ? el.WindowHandle : (requiredHandle ?? 0),
+                ScreenX: el.ScreenX,
+                ScreenY: el.ScreenY,
+                ScreenW: el.ScreenW,
+                ScreenH: el.ScreenH,
+                ControlType: el.ControlType,
+                Name: el.Name,
+                AutomationId: el.AutomationId,
+                RuntimeId: el.RuntimeId));
+        }
+
+        foreach (var ph in TargetResolutionEngine.FindStrictOcrMatches(ocr, nearText, bounds))
+        {
+            if (excludeTarget != null && IsExcludedTargetOcrAnchor(ph, excludeTarget))
+                continue;
+
+            raw.Add(new AnchorEvidence(
+                Source: "OCR",
+                QueryText: nearText,
+                WindowHandle: requiredHandle ?? 0,
+                ScreenX: ph.ScreenX,
+                ScreenY: ph.ScreenY,
+                ScreenW: ph.ScreenW,
+                ScreenH: ph.ScreenH,
+                Name: ph.Text));
+        }
+
+        // Deduplicate same-spot anchors, preferring UIA over OCR when both cover the same label
+        var deduped = new List<AnchorEvidence>();
+        foreach (var item in raw.OrderBy(r => r.Source == "UIA" ? 0 : 1).ThenBy(r => r.ScreenY).ThenBy(r => r.ScreenX))
+        {
+            bool sameSpot = deduped.Any(d =>
+                Math.Abs(d.CenterScreenX - item.CenterScreenX) <= 64 &&
+                Math.Abs(d.CenterScreenY - item.CenterScreenY) <= 24);
+            if (!sameSpot)
+                deduped.Add(item);
+        }
+
+        return deduped;
+    }
+
     private static List<(int ScreenX, int ScreenY, int ScreenW, int ScreenH)> CollectScopedAnchors(
         IReadOnlyList<UiElementInfo> uia,
         IReadOnlyList<OcrLineInfo> ocr,
         string nearText,
         long? requiredHandle,
-        Win32.RECT? bounds)
+        Win32.RECT? bounds,
+        UiElementInfo? excludeTarget = null) =>
+        CollectScopedAnchorEvidence(uia, ocr, nearText, requiredHandle, bounds, excludeTarget)
+            .Select(a => a.Rect)
+            .ToList();
+
+    private static AnchorEvidence? ResolveUniqueIndependentAnchor(
+        IReadOnlyList<UiElementInfo> uia,
+        IReadOnlyList<OcrLineInfo> ocr,
+        string nearText,
+        long ownerHandle,
+        Win32.RECT? ownerBounds,
+        UiElementInfo targetEl)
     {
-        var raw = new List<(int X, int Y, int W, int H)>();
+        long? reqHandle = ownerHandle != 0 ? ownerHandle : null;
+        var anchors = CollectScopedAnchorEvidence(uia, ocr, nearText, reqHandle, ownerBounds, excludeTarget: targetEl);
+        if (anchors.Count != 1)
+            return null;
 
-        foreach (var el in TargetResolutionEngine.FindStrictUiaMatches(uia, nearText, null, null, requiredHandle, bounds, matchElementValue: true))
-            raw.Add((el.ScreenX, el.ScreenY, el.ScreenW, el.ScreenH));
-
-        foreach (var ph in TargetResolutionEngine.FindStrictOcrMatches(ocr, nearText, bounds))
-            raw.Add((ph.ScreenX, ph.ScreenY, ph.ScreenW, ph.ScreenH));
-
-        var deduped = new List<(int ScreenX, int ScreenY, int ScreenW, int ScreenH)>();
-        foreach (var item in raw.OrderBy(r => r.Y).ThenBy(r => r.X))
-        {
-            int cx = item.X + item.W / 2;
-            int cy = item.Y + item.H / 2;
-            bool sameSpot = deduped.Any(d =>
-                Math.Abs((d.ScreenX + d.ScreenW / 2) - cx) <= 64 &&
-                Math.Abs((d.ScreenY + d.ScreenH / 2) - cy) <= 24);
-            if (!sameSpot)
-                deduped.Add((item.X, item.Y, item.W, item.H));
-        }
-
-        return deduped;
+        var aligned = TargetResolutionEngine.FilterByAnchorRowOrContainer(
+            new[] { targetEl },
+            anchors[0].Rect,
+            e => (e.CenterScreenX, e.CenterScreenY, e.ScreenH));
+        return aligned.Count == 1 ? anchors[0] : null;
     }
+
+    private async Task<AnchorEvidence?> CapturePreDispatchAnchorFromSnapshotAsync(
+        MonitorInfoDto mon,
+        ScreenCaptureResult? reusableUi,
+        ResolvedTargetIdentity identity,
+        string anchorQuery,
+        bool? explicitOcr,
+        CancellationToken ct)
+    {
+        var ui = (reusableUi != null && reusableUi.Monitor.Index == mon.Index)
+            ? reusableUi
+            : _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+        long ownerHandle = identity.OwningWindowHandle != 0
+            ? identity.OwningWindowHandle
+            : (ui.ForegroundWindow?.Handle ?? 0);
+        var ownerBounds = ResolveWindowRect(ui, ownerHandle) ?? identity.OwningWindowBounds;
+
+        // UIA first (zero extra OCR when row label is exposed via UIA)
+        var uiaOnly = ResolveUniqueIndependentAnchor(ui.Elements, Array.Empty<OcrLineInfo>(), anchorQuery, ownerHandle, ownerBounds, identity.Element);
+        if (uiaOnly != null)
+            return uiaOnly;
+
+        if (!IsOcrPermitted(explicitOcr))
+            return null;
+
+        // Fall back to OCR only when UIA did not contain the independent row anchor and OCR is permitted
+        var (lines, _, _, completeness) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+        if (completeness != OcrCompleteness.Complete)
+            return null;
+
+        _lastOcrLines = lines;
+        _lastOcrMonitorIndex = mon.Index;
+        _lastOcrCaptureMs = _clock.ElapsedMs;
+        return ResolveUniqueIndependentAnchor(ui.Elements, lines, anchorQuery, ownerHandle, ownerBounds, identity.Element);
+    }
+
+    private static bool IsToggleOrSelectionControl(UiElementInfo? el)
+    {
+        if (el == null) return false;
+        if (!string.IsNullOrWhiteSpace(el.ToggleState) || el.IsSelected.HasValue)
+            return true;
+        return el.ControlType.Equals("CheckBox", StringComparison.OrdinalIgnoreCase) ||
+               el.ControlType.Equals("RadioButton", StringComparison.OrdinalIgnoreCase) ||
+               el.ControlType.Equals("ToggleButton", StringComparison.OrdinalIgnoreCase) ||
+               el.ControlType.Equals("TabItem", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasControlStateExpectation(JsonElement exp) =>
+        GetBool(exp, "checked").HasValue ||
+        !string.IsNullOrWhiteSpace(GetString(exp, "toggle_state")) ||
+        GetBool(exp, "selected").HasValue ||
+        GetBool(exp, "expanded").HasValue ||
+        !string.IsNullOrWhiteSpace(GetString(exp, "expand_state")) ||
+        HasExplicitProperty(exp, "value") ||
+        !string.IsNullOrWhiteSpace(GetString(exp, "value_contains"));
 
     private async Task<IpcResponse> HandleSeeScreenAsync(
         JsonElement? args,
         CancellationToken ct,
         bool skipWaitStable = false,
         (int ScreenX, int ScreenY)? lastClickMarker = null,
-        bool isFollowUpCapture = false)
+        bool isFollowUpCapture = false,
+        (ScreenCaptureResult? PreUi, IReadOnlyList<OcrLineInfo> PreOcr)? followUpChangesOnlyBaseline = null)
     {
         EnsureSideEffectAuthorized(requireWrite: false);
 
@@ -2217,10 +2641,10 @@ public sealed class SessionController : IDisposable
                 fullResolution: fullRes,
                 profile: SpeedProfile,
                 showGrid: showGrid,
-                runOcr: runOcr,
+                runOcr: runOcr ?? _activeBatchOcrOverride,
                 enableAutoOcr: EnableNativeOcr,
                 regionX: rx, regionY: ry, regionW: rw, regionH: rh,
-                previousImageCapture: _lastImageCapture,
+                previousImageCapture: IsLastImageValidForCurrentScope(mon) ? _lastImageCapture : null,
                 lastClickMarker: lastClickMarker,
                 startingElementId: startId,
                 ct: ct);
@@ -2234,17 +2658,17 @@ public sealed class SessionController : IDisposable
         }
         sw.Stop();
 
-        bool changesOnly = !isFollowUpCapture && (GetBool(args, "changes_only") ?? false);
+        bool changesOnly = followUpChangesOnlyBaseline.HasValue || (!isFollowUpCapture && (GetBool(args, "changes_only") ?? false));
         var priorBaseline = _changesBaseline;
 
         if (includeImage)
-            _lastImageCapture = cap;
-        if (includeUiTree)
+            RegisterImageCapture(cap, mon, registerUiIds: includeUiTree);
+        else if (includeUiTree)
             RegisterUiSnapshotGeneration(cap, mon);
         else
             InvalidateActiveGeneration(clearImageTransform: false);
 
-        if (cap.OcrRan)
+        if (cap.OcrRan && cap.OcrCompleteness == OcrCompleteness.Complete)
         {
             _lastOcrLines = cap.OcrLines;
             _lastOcrMonitorIndex = mon.Index;
@@ -2269,7 +2693,16 @@ public sealed class SessionController : IDisposable
             $"{(cap.OcrRan ? $", OCR {cap.OcrMs}ms/{cap.OcrLines.Count} ln" : "")}) in {sw.ElapsedMilliseconds}ms");
 
         string formattedText;
-        if (changesOnly)
+        if (followUpChangesOnlyBaseline.HasValue)
+        {
+            var (preUi, preOcr) = followUpChangesOnlyBaseline.Value;
+            bool validFollowUpBaseline = preUi != null && preUi.Monitor.Index == mon.Index && !cap.IsCropped && includeUiTree;
+            formattedText = validFollowUpBaseline
+                ? FormatChangesOnlyDiff(cap, cap.OcrRan ? cap.OcrLines : Array.Empty<OcrLineInfo>(), preUi!, preOcr, includeImage, sw.ElapsedMilliseconds)
+                : FormatCompactFreshSnapshot(cap, includeUiTree, includeImage, sw.ElapsedMilliseconds,
+                    "monitor or baseline scope changed, returning fresh compact baseline");
+        }
+        else if (changesOnly)
         {
             bool validBaseline = priorBaseline != null &&
                                  priorBaseline.SessionId == _currentSessionId &&
@@ -2280,7 +2713,7 @@ public sealed class SessionController : IDisposable
             formattedText = validBaseline
                 ? FormatChangesOnlyDiff(cap, cap.OcrRan ? cap.OcrLines : new List<OcrLineInfo>(), priorBaseline!.Ui, priorBaseline.Ocr, includeImage, sw.ElapsedMilliseconds)
                 : FormatCompactFreshSnapshot(cap, includeUiTree, includeImage, sw.ElapsedMilliseconds,
-                    cap.IsCropped ? "region crop requested — returning fresh compact baseline" : "no valid scoped baseline on this monitor — returning fresh compact baseline");
+                    cap.IsCropped ? "region crop requested, returning fresh compact baseline" : "no valid scoped baseline on this monitor, returning fresh compact baseline");
         }
         else
         {
@@ -2361,7 +2794,7 @@ public sealed class SessionController : IDisposable
             }
             else
             {
-                sb.AppendLine("Interactive UI elements: (none exposed via UIA — use OCR text=\"...\" or visual grid coordinates x, y)");
+                sb.AppendLine("Interactive UI elements: (none exposed via UIA; use OCR text=\"...\" or visual grid coordinates x, y)");
             }
         }
 
@@ -2374,7 +2807,7 @@ public sealed class SessionController : IDisposable
             string dedupNote = uniqueOcr.Count < cap.OcrLines.Count
                 ? $"{uniqueOcr.Count} unique of {cap.OcrLines.Count} lines"
                 : $"{cap.OcrLines.Count} lines";
-            sb.AppendLine($"OCR visible text ({dedupNote} — ALL clickable via text=\"...\" + optional near_text=\"...\"):");
+            sb.AppendLine($"OCR visible text ({dedupNote}, ALL clickable via text=\"...\" + optional near_text=\"...\"):");
             foreach (var line in uniqueOcr.Take(maxLines))
             {
                 string txt = line.Text.Length > 100 ? line.Text[..100] + "…" : line.Text;
@@ -2427,18 +2860,75 @@ public sealed class SessionController : IDisposable
 
     private async Task<IpcResponse> HandleClickAsync(JsonElement? args, CancellationToken ct)
     {
+        if (TryGetExpectObject(args, out var clickExpectValidation))
+        {
+            string? expErr = ValidateExpectObject(clickExpectValidation, 1);
+            if (expErr != null)
+                return ErrorResponse(expErr);
+            bool? explicitOcr = GetBool(args, "ocr") ?? _activeBatchOcrOverride;
+            if (explicitOcr == false &&
+                (!string.IsNullOrWhiteSpace(GetString(clickExpectValidation, "text")) ||
+                 !string.IsNullOrWhiteSpace(GetString(clickExpectValidation, "text_absent"))))
+            {
+                return ErrorResponse("INVALID_EXPECT: 'expect' requires OCR text verification, which conflicts with explicit ocr=false.");
+            }
+        }
+        else if (args.HasValue && args.Value.ValueKind == JsonValueKind.Object &&
+                 args.Value.TryGetProperty("expect", out var rawClickExp) &&
+                 rawClickExp.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            return ErrorResponse("INVALID_EXPECT: 'expect' must be a JSON object.");
+        }
+
         var mon = GetCurrentMonitor();
-        var preUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-        var (sx, sy, targetDesc, highlightRect) = await ResolveTargetPointAsync(args, ct);
-        var preTargetEl = FindClosestElementAtPoint(preUi.Elements, sx, sy);
+        _lastResolvedTargetIdentity = null;
+        var preUi = ConsumePrefetchedOrCaptureUi(mon);
+        var (sx, sy, targetDesc, highlightRect) = await ResolveTargetPointAsync(args, ct, prefetchedUi: preUi);
+        var resolvedIdentity = _lastResolvedTargetIdentity;
+        var preTargetEl = resolvedIdentity?.Element ?? FindClosestElementAtPoint(preUi.Elements, sx, sy);
+
+        // Capture independent pre-dispatch row/container evidence if expect.near_text will be used to corroborate control identity
+        if (resolvedIdentity != null &&
+            resolvedIdentity.PreDispatchAnchor == null &&
+            TryGetExpectObject(args, out var preExpectForAnchor) &&
+            HasControlStateExpectation(preExpectForAnchor))
+        {
+            string? expNearPre = GetString(preExpectForAnchor, "near_text");
+            if (!string.IsNullOrWhiteSpace(expNearPre))
+            {
+                var capturedPreAnchor = await CapturePreDispatchAnchorFromSnapshotAsync(
+                    mon, preUi, resolvedIdentity, expNearPre!, GetBool(args, "ocr"), ct);
+                if (capturedPreAnchor != null)
+                {
+                    resolvedIdentity = resolvedIdentity with
+                    {
+                        PreDispatchAnchor = capturedPreAnchor,
+                        OriginalAnchorRect = resolvedIdentity.OriginalAnchorRect ?? capturedPreAnchor.Rect
+                    };
+                }
+            }
+        }
 
         // Pre-action goal check when an explicit control-state expect is already satisfied
         if (TryGetExpectObject(args, out var preExpectObj) &&
             IsControlStateOnlyExpectation(preExpectObj) &&
+            (string.IsNullOrWhiteSpace(GetString(preExpectObj, "near_text")) || resolvedIdentity?.PreDispatchAnchor != null) &&
             preTargetEl != null &&
             MatchesControlStateExpectation(preTargetEl, preExpectObj))
         {
-            return OkResponse($"[skipped_already_satisfied] {targetDesc} already satisfies expected state.");
+            if (!_stepUsedPredictionHint)
+                return OkResponse($"[skipped_already_satisfied] {targetDesc} already satisfies expected state.");
+
+            // Revalidate live before skipping on a predicted snapshot!
+            var liveVerifyUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+            var livePre = resolvedIdentity != null
+                ? (RelocateIdentityInSnapshot(mon, liveVerifyUi, Array.Empty<OcrLineInfo>(), resolvedIdentity, requireForegroundMatch: false) is { Status: TargetRelocationStatus.Matched, Element: var matched } ? matched : null)
+                : FindMatchingIdentityInLiveSnapshot(preTargetEl, liveVerifyUi.Elements);
+            if (livePre != null && MatchesControlStateExpectation(livePre, preExpectObj))
+            {
+                _lastBatchVerifiedUiSnapshot = liveVerifyUi;
+                return OkResponse($"[skipped_already_satisfied] {targetDesc} already satisfies expected state.");
+            }
         }
 
         string button = GetString(args, "button") ?? "left";
@@ -2466,35 +2956,48 @@ public sealed class SessionController : IDisposable
 
         EnsureSideEffectAuthorized(requireWrite: true);
 
+        bool isUiaSemanticOrIdClick = GetInt(args, "element_id").HasValue ||
+                                      !string.IsNullOrWhiteSpace(GetString(args, "element_name")) ||
+                                      !string.IsNullOrWhiteSpace(GetString(args, "automation_id")) ||
+                                      !string.IsNullOrWhiteSpace(GetString(args, "control_type"));
+        long expectedWinHandle = resolvedIdentity?.OwningWindowHandle is > 0
+            ? resolvedIdentity.OwningWindowHandle
+            : (preTargetEl?.WindowHandle is > 0
+                ? preTargetEl.WindowHandle
+                : (preUi.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle()));
+
+        (int Width, int Height)? targetSize = highlightRect.HasValue ? (highlightRect.Value.W, highlightRect.Value.H) : null;
+        var recheckBeforeDown = BuildPreMouseDownTargetRecheck(
+            mon,
+            expectedWinHandle,
+            isUiaSemanticOrIdClick ? resolvedIdentity : null,
+            isUiaSemanticOrIdClick ? preTargetEl : null,
+            sx,
+            sy,
+            targetDesc);
+
+        // Stage 3: Subscribe to BOTH display and UIA changes BEFORE dispatch when verifying an explicit expect!
+        bool hasExpect = TryGetExpectObject(args, out _);
+        using var dispScope = hasExpect ? _inspection.ObservationBroker.SubscribeScoped(mon.Index) : null;
+        using var uiaSub = hasExpect ? _inspection.SubscribeUiaChanges(mon, expectedWinHandle != 0 ? expectedWinHandle : null) : null;
+
         string dispatchSummary;
-        // Optional direct native UIA3 Invoke/Toggle/Select execution (instant, zero mouse travel)
+        // Optional direct native UIA3 Invoke/Toggle/Select execution (instant, zero mouse travel, ALWAYS live-revalidated first)
         if (directUia && clicks == 1 && button.Equals("left", StringComparison.OrdinalIgnoreCase) && (modifiers == null || modifiers.Count == 0))
         {
+            EnsureSideEffectAuthorized(requireWrite: true);
+            var (recheckedX, recheckedY) = recheckBeforeDown();
+            sx = recheckedX;
+            sy = recheckedY;
             EnsureSideEffectAuthorized(requireWrite: true);
             if (_inspection.TryDirectInvoke(sx, sy, out string pattern))
             {
                 _overlay.ShowClickRipple(sx, sy, label);
                 Log("UIA", $"Direct UIA3 {pattern} on {label} ({sx},{sy})");
                 dispatchSummary = $"Executed direct UIA3 {pattern} on {label}.";
-                return await VerifyActionPostconditionAsync(args, mon, preUi, preTargetEl, sx, sy, dispatchSummary, ct);
+                return await VerifyActionPostconditionAsync(args, mon, preUi, preTargetEl, resolvedIdentity, expectedWinHandle, sx, sy, dispatchSummary, ct, dispScope, uiaSub);
             }
         }
-
-        bool isUiaSemanticOrIdClick = GetInt(args, "element_id").HasValue ||
-                                      !string.IsNullOrWhiteSpace(GetString(args, "element_name")) ||
-                                      !string.IsNullOrWhiteSpace(GetString(args, "automation_id")) ||
-                                      !string.IsNullOrWhiteSpace(GetString(args, "control_type"));
-        long expectedWinHandle = preTargetEl?.WindowHandle is > 0
-            ? preTargetEl.WindowHandle
-            : (preUi.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle());
-        (int Width, int Height)? targetSize = highlightRect.HasValue ? (highlightRect.Value.W, highlightRect.Value.H) : null;
-        var recheckBeforeDown = BuildPreMouseDownTargetRecheck(
-            mon,
-            expectedWinHandle,
-            isUiaSemanticOrIdClick ? preTargetEl : null,
-            sx,
-            sy,
-            targetDesc);
 
         EnsureSideEffectAuthorized(requireWrite: true);
         Log("CLICK", $"{label} at screen ({sx}, {sy})");
@@ -2507,7 +3010,7 @@ public sealed class SessionController : IDisposable
         _overlay.ShowClickRipple(sx, sy, label);
         dispatchSummary = $"Executed {label}.";
 
-        return await VerifyActionPostconditionAsync(args, mon, preUi, preTargetEl, sx, sy, dispatchSummary, ct);
+        return await VerifyActionPostconditionAsync(args, mon, preUi, preTargetEl, resolvedIdentity, expectedWinHandle, sx, sy, dispatchSummary, ct, dispScope, uiaSub);
     }
 
     private async Task<IpcResponse> HandleMoveOrDragAsync(JsonElement? args, CancellationToken ct)
@@ -2581,8 +3084,34 @@ public sealed class SessionController : IDisposable
         return Math.Clamp(raw, -25, 25);
     }
 
-    private async Task<IpcResponse> HandleTypeAsync(JsonElement? args, CancellationToken ct)
+    private async Task<IpcResponse> HandleTypeAsync(JsonElement? args, CancellationToken ct, bool evaluateExpect = true)
     {
+        bool hasStandaloneExpect = false;
+        JsonElement standaloneExpect = default;
+        bool? explicitOcr = GetBool(args, "ocr") ?? _activeBatchOcrOverride;
+        if (evaluateExpect)
+        {
+            if (TryGetExpectObject(args, out standaloneExpect))
+            {
+                hasStandaloneExpect = true;
+                string? expErr = ValidateExpectObject(standaloneExpect, 1);
+                if (expErr != null)
+                    return ErrorResponse(expErr);
+                if (explicitOcr == false &&
+                    (!string.IsNullOrWhiteSpace(GetString(standaloneExpect, "text")) ||
+                     !string.IsNullOrWhiteSpace(GetString(standaloneExpect, "text_absent"))))
+                {
+                    return ErrorResponse("INVALID_EXPECT: 'expect' requires OCR text verification, which conflicts with explicit ocr=false.");
+                }
+            }
+            else if (args.HasValue && args.Value.ValueKind == JsonValueKind.Object &&
+                     args.Value.TryGetProperty("expect", out var rawTypeExp) &&
+                     rawTypeExp.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                return ErrorResponse("INVALID_EXPECT: 'expect' must be a JSON object.");
+            }
+        }
+
         string text = GetString(args, "text_to_type") ?? GetString(args, "text") ?? string.Empty;
         bool clearFirst = GetBool(args, "clear_first") ?? false;
         bool pressEnter = GetBool(args, "press_enter") ?? false;
@@ -2591,17 +3120,59 @@ public sealed class SessionController : IDisposable
         var mon = GetCurrentMonitor();
         long expectedWindowHandle = _inspection.GetForegroundWindowHandle();
         int? targetSx = null, targetSy = null;
+        ResolvedTargetIdentity? resolvedFieldIdentity = null;
+        UiElementInfo? expectedFieldEl = null;
 
         if (HasTypeTargetPoint(args))
         {
+            _lastResolvedTargetIdentity = null;
+            var preUi = ConsumePrefetchedOrCaptureUi(mon);
             var (sx, sy, desc, rect) = await ResolveTargetPointAsync(
                 args, ct,
                 elementKey: "element_id", xKey: "x", yKey: "y",
-                nameKey: "element_name", autoIdKey: "automation_id", textKey: "target_text");
+                nameKey: "element_name", autoIdKey: "automation_id", textKey: "target_text",
+                prefetchedUi: preUi);
             targetSx = sx;
             targetSy = sy;
-            expectedWindowHandle = ResolveExpectedWindowHandleAtPoint(mon, sx, sy, expectedWindowHandle);
-            if (rect.HasValue) _overlay.ShowHighlightBox(rect.Value.X, rect.Value.Y, rect.Value.W, rect.Value.H, $"Focus {desc}", 700);
+            resolvedFieldIdentity = _lastResolvedTargetIdentity;
+            expectedFieldEl = resolvedFieldIdentity?.Element ?? FindClosestElementAtPoint(preUi.Elements, sx, sy);
+            if (hasStandaloneExpect &&
+                resolvedFieldIdentity != null &&
+                resolvedFieldIdentity.PreDispatchAnchor == null &&
+                HasControlStateExpectation(standaloneExpect))
+            {
+                string? expNearPre = GetString(standaloneExpect, "near_text");
+                if (!string.IsNullOrWhiteSpace(expNearPre))
+                {
+                    var capturedPreAnchor = await CapturePreDispatchAnchorFromSnapshotAsync(
+                        mon, preUi, resolvedFieldIdentity, expNearPre!, explicitOcr, ct);
+                    if (capturedPreAnchor != null)
+                    {
+                        resolvedFieldIdentity = resolvedFieldIdentity with
+                        {
+                            PreDispatchAnchor = capturedPreAnchor,
+                            OriginalAnchorRect = resolvedFieldIdentity.OriginalAnchorRect ?? capturedPreAnchor.Rect
+                        };
+                    }
+                }
+            }
+            expectedWindowHandle = resolvedFieldIdentity?.OwningWindowHandle is > 0
+                ? resolvedFieldIdentity.OwningWindowHandle
+                : (expectedFieldEl?.WindowHandle is > 0
+                    ? expectedFieldEl.WindowHandle
+                    : ResolveExpectedWindowHandleAtPoint(mon, sx, sy, expectedWindowHandle));
+            if (rect.HasValue)
+            {
+                _lastFocalTargetRect = rect.Value;
+                _overlay.ShowHighlightBox(rect.Value.X, rect.Value.Y, rect.Value.W, rect.Value.H, $"Focus {desc}", 700);
+            }
+            else if (expectedFieldEl != null)
+            {
+                _lastFocalTargetRect = (expectedFieldEl.ScreenX, expectedFieldEl.ScreenY, expectedFieldEl.ScreenW, expectedFieldEl.ScreenH);
+            }
+
+            using var standaloneDispScope = hasStandaloneExpect ? _inspection.ObservationBroker.SubscribeScoped(mon.Index) : null;
+            using var standaloneUiaSub = hasStandaloneExpect ? _inspection.SubscribeUiaChanges(mon, expectedWindowHandle != 0 ? expectedWindowHandle : null) : null;
 
             EnsureSideEffectAuthorized(requireWrite: true);
             if (directUia && !clearFirst && _inspection.TryDirectSetValue(sx, sy, text))
@@ -2613,23 +3184,85 @@ public sealed class SessionController : IDisposable
                 {
                     await _clock.DelayAsync(16, ct);
                     EnsureSideEffectAuthorized(requireWrite: true);
-                    VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "pressing Enter after direct UIA3 SetValue");
+                    VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, "pressing Enter after direct UIA3 SetValue");
                     await _input.PressKeysAsync("Enter", ct);
                 }
-                return OkResponse($"Set {text.Length} characters via direct UIA3{(pressEnter ? " and pressed Enter" : "")}.");
+                string directSummary = $"Set {text.Length} characters via direct UIA3{(pressEnter ? " and pressed Enter" : "")}.";
+                if (hasStandaloneExpect)
+                {
+                    var (okExp, detailExp) = await WaitForExpectPostconditionAsync(
+                        standaloneExpect, mon, sx, sy, expectedFieldEl, resolvedFieldIdentity, expectedWindowHandle, ct,
+                        allowOcrOverride: explicitOcr,
+                        existingDispScope: standaloneDispScope,
+                        existingUiaSub: standaloneUiaSub);
+                    if (!okExp)
+                        return ErrorResponse($"POSTCONDITION_FAILED: {directSummary} {detailExp}");
+                    return OkResponse($"[verified] {directSummary} ({detailExp})");
+                }
+                return OkResponse(directSummary);
             }
 
             EnsureSideEffectAuthorized(requireWrite: true);
             var fieldSize = rect.HasValue ? ((int Width, int Height)?)(rect.Value.W, rect.Value.H) : null;
+            bool isUiaSemanticOrIdTarget = GetInt(args, "element_id").HasValue ||
+                                           !string.IsNullOrWhiteSpace(GetString(args, "element_name")) ||
+                                           !string.IsNullOrWhiteSpace(GetString(args, "automation_id")) ||
+                                           !string.IsNullOrWhiteSpace(GetString(args, "control_type"));
             await _input.ClickAsync(sx, sy, "left", 1, null, ct, fieldSize,
-                BuildPreMouseDownTargetRecheck(mon, expectedWindowHandle, null, sx, sy, desc));
+                BuildPreMouseDownTargetRecheck(
+                    mon,
+                    expectedWindowHandle,
+                    isUiaSemanticOrIdTarget ? resolvedFieldIdentity : null,
+                    isUiaSemanticOrIdTarget ? expectedFieldEl : null,
+                    sx,
+                    sy,
+                    desc));
             _overlay.ShowClickRipple(sx, sy, $"Focus {desc}");
             await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 15 : 28, ct);
-            expectedWindowHandle = ResolveExpectedWindowHandleAtPoint(mon, sx, sy, expectedWindowHandle);
-        }
+            // Preserve original expectedWindowHandle, resolvedFieldIdentity, and expectedFieldEl across the focus click!
+            // Never overwrite expectedWindowHandle from whatever popped up at (sx, sy) after the click.
 
-        // Verify actual foreground window and focused field before clearing, typing, pasting, or submitting Enter!
-        VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "typing");
+            return await CompleteTypingAfterFocusAsync(
+                args, mon, text, clearFirst, pressEnter,
+                expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl,
+                hasStandaloneExpect, standaloneExpect, explicitOcr, standaloneDispScope, standaloneUiaSub, ct);
+        }
+        else
+        {
+            var preUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+            if (expectedWindowHandle == 0)
+                expectedWindowHandle = preUi.ForegroundWindow?.Handle ?? 0;
+            expectedFieldEl = preUi.Elements.FirstOrDefault(e => e.HasFocus);
+            using var standaloneDispScope = hasStandaloneExpect ? _inspection.ObservationBroker.SubscribeScoped(mon.Index) : null;
+            using var standaloneUiaSub = hasStandaloneExpect ? _inspection.SubscribeUiaChanges(mon, expectedWindowHandle != 0 ? expectedWindowHandle : null) : null;
+
+            return await CompleteTypingAfterFocusAsync(
+                args, mon, text, clearFirst, pressEnter,
+                expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl,
+                hasStandaloneExpect, standaloneExpect, explicitOcr, standaloneDispScope, standaloneUiaSub, ct);
+        }
+    }
+
+    private async Task<IpcResponse> CompleteTypingAfterFocusAsync(
+        JsonElement? args,
+        MonitorInfoDto mon,
+        string text,
+        bool clearFirst,
+        bool pressEnter,
+        long expectedWindowHandle,
+        int? targetSx,
+        int? targetSy,
+        ResolvedTargetIdentity? resolvedFieldIdentity,
+        UiElementInfo? expectedFieldEl,
+        bool hasStandaloneExpect,
+        JsonElement standaloneExpect,
+        bool? explicitOcr,
+        CoalescedChangeSubscription? standaloneDispScope,
+        CoalescedChangeSubscription? standaloneUiaSub,
+        CancellationToken ct)
+    {
+        // Verify positive foreground window AND original field focus identity before clearing, typing, pasting, or submitting Enter!
+        VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, "typing");
 
         // Detect active terminal process so we never auto-send Ctrl+V (prints ^V in conhost)
         string fgProc = _inspection.GetForegroundProcessName();
@@ -2639,11 +3272,11 @@ public sealed class SessionController : IDisposable
         if (clearFirst)
         {
             EnsureSideEffectAuthorized(requireWrite: true);
-            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "clearing field");
+            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, "clearing field");
             await _input.PressKeysAsync("Ctrl+A", ct);
             await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 10 : 18, ct);
             EnsureSideEffectAuthorized(requireWrite: true);
-            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "deleting selection");
+            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, "deleting selection");
             await _input.PressKeysAsync("Backspace", ct);
             await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 10 : 18, ct);
         }
@@ -2660,13 +3293,14 @@ public sealed class SessionController : IDisposable
 
         if (preferClipboard && text.Length > 0)
         {
-            pastedViaClipboard = await TrySerializedSafeClipboardPasteAsync(mon, expectedWindowHandle, targetSx, targetSy, text, ct);
+            pastedViaClipboard = await TrySerializedSafeClipboardPasteAsync(
+                mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, text, ct);
         }
 
         if (!pastedViaClipboard && text.Length > 0)
         {
             EnsureSideEffectAuthorized(requireWrite: true);
-            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "direct typing");
+            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, "direct typing");
             await _input.TypeTextAsync(text, ct);
         }
 
@@ -2676,11 +3310,26 @@ public sealed class SessionController : IDisposable
         {
             await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 12 : 20, ct);
             EnsureSideEffectAuthorized(requireWrite: true);
-            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "pressing Enter");
+            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, resolvedFieldIdentity, expectedFieldEl, "pressing Enter");
             await _input.PressKeysAsync("Enter", ct);
         }
 
-        return OkResponse($"Typed {text.Length} characters{(pressEnter ? " and pressed Enter" : "")}.");
+        string summaryMsg = $"Typed {text.Length} characters{(pressEnter ? " and pressed Enter" : "")}.";
+        if (hasStandaloneExpect)
+        {
+            int cx = targetSx ?? (mon.X + mon.Width / 2);
+            int cy = targetSy ?? (mon.Y + mon.Height / 2);
+            var (okExp, detailExp) = await WaitForExpectPostconditionAsync(
+                standaloneExpect, mon, cx, cy, expectedFieldEl, resolvedFieldIdentity, expectedWindowHandle, ct,
+                allowOcrOverride: explicitOcr,
+                existingDispScope: standaloneDispScope,
+                existingUiaSub: standaloneUiaSub);
+            if (!okExp)
+                return ErrorResponse($"POSTCONDITION_FAILED: {summaryMsg} {detailExp}");
+            return OkResponse($"[verified] {summaryMsg} ({detailExp})");
+        }
+
+        return OkResponse(summaryMsg);
     }
 
     private long ResolveExpectedWindowHandleAtPoint(MonitorInfoDto mon, int sx, int sy, long fallbackFgHandle)
@@ -2706,44 +3355,128 @@ public sealed class SessionController : IDisposable
         return fallbackFgHandle;
     }
 
-    private void VerifyTypingFocusOrThrow(MonitorInfoDto mon, long expectedWindowHandle, int? targetSx, int? targetSy, string phase)
+    private void VerifyTypingFocusOrThrow(
+        MonitorInfoDto mon,
+        long expectedWindowHandle,
+        int? targetSx,
+        int? targetSy,
+        ResolvedTargetIdentity? targetIdentity,
+        UiElementInfo? expectedFieldEl,
+        string phase)
     {
         long actualFg = _inspection.GetForegroundWindowHandle();
-        if (expectedWindowHandle != 0 && actualFg != 0 && actualFg != expectedWindowHandle)
+        if (expectedWindowHandle != 0 && actualFg != expectedWindowHandle)
         {
             throw new SafetyAbortException(ErrorResponse(
                 $"FOCUS_STOLEN: Foreground window changed from handle={expectedWindowHandle} to handle={actualFg} before {phase}; aborted to prevent unintended input or submission."));
         }
 
         var liveUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-        if (expectedWindowHandle != 0 && liveUi.ForegroundWindow != null && liveUi.ForegroundWindow.Handle != expectedWindowHandle)
+        if (expectedWindowHandle != 0)
         {
-            throw new SafetyAbortException(ErrorResponse(
-                $"FOCUS_STOLEN: Active window is now \"{liveUi.ForegroundWindow.Title}\" ({liveUi.ForegroundWindow.ProcessName}) instead of expected window handle={expectedWindowHandle} before {phase}; aborted."));
-        }
-
-        var focusedEl = liveUi.Elements.FirstOrDefault(e => e.HasFocus);
-        if (focusedEl != null)
-        {
-            if (expectedWindowHandle != 0 && focusedEl.WindowHandle != 0 && focusedEl.WindowHandle != expectedWindowHandle)
+            if (liveUi.ForegroundWindow == null || liveUi.ForegroundWindow.Handle != expectedWindowHandle)
             {
+                string fgDesc = liveUi.ForegroundWindow != null
+                    ? $"\"{liveUi.ForegroundWindow.Title}\" ({liveUi.ForegroundWindow.ProcessName}, handle={liveUi.ForegroundWindow.Handle})"
+                    : "none";
                 throw new SafetyAbortException(ErrorResponse(
-                    $"FOCUS_STOLEN: Focused control {focusedEl.ControlType} \"{focusedEl.Name}\" belongs to window handle={focusedEl.WindowHandle} instead of expected handle={expectedWindowHandle} before {phase}; aborted."));
+                    $"FOCUS_STOLEN: Active window is now {fgDesc} instead of expected window handle={expectedWindowHandle} before {phase}; aborted."));
             }
 
             if (targetSx.HasValue && targetSy.HasValue)
             {
-                int sx = targetSx.Value;
-                int sy = targetSy.Value;
-                bool insideFocused = sx >= focusedEl.ScreenX - 48 &&
-                                     sx <= focusedEl.ScreenX + focusedEl.ScreenW + 48 &&
-                                     sy >= focusedEl.ScreenY - 48 &&
-                                     sy <= focusedEl.ScreenY + focusedEl.ScreenH + 48;
-                if (!insideFocused)
+                var expWin = liveUi.Windows.FirstOrDefault(w => w.Handle == expectedWindowHandle && !w.IsMinimized);
+                if (expWin == null)
                 {
                     throw new SafetyAbortException(ErrorResponse(
-                        $"FOCUS_MISMATCH: Target field at ({sx},{sy}) does not hold keyboard focus (focused control is {focusedEl.ControlType} \"{focusedEl.Name}\") before {phase}; aborted."));
+                        $"FOCUS_STOLEN: Original target window handle={expectedWindowHandle} is no longer visible before {phase}; aborted."));
                 }
+
+                var coveringWin = liveUi.Windows
+                    .Where(w => !w.IsMinimized && w.Handle != expectedWindowHandle &&
+                                targetSx.Value >= w.X && targetSx.Value < w.X + w.Width &&
+                                targetSy.Value >= w.Y && targetSy.Value < w.Y + w.Height &&
+                                (w.IsForeground || w.ZOrder < expWin.ZOrder))
+                    .FirstOrDefault();
+                if (coveringWin != null)
+                {
+                    throw new SafetyAbortException(ErrorResponse(
+                        $"FOCUS_STOLEN: Covering popup \"{coveringWin.Title}\" (handle={coveringWin.Handle}) obscured target field before {phase}; aborted."));
+                }
+            }
+        }
+
+        var focusedElements = liveUi.Elements.Where(e => e.HasFocus).ToList();
+        foreach (var fe in focusedElements)
+        {
+            if (expectedWindowHandle != 0 && fe.WindowHandle != 0 && fe.WindowHandle != expectedWindowHandle)
+            {
+                throw new SafetyAbortException(ErrorResponse(
+                    $"FOCUS_STOLEN: Focused control {fe.ControlType} \"{fe.Name}\" belongs to window handle={fe.WindowHandle} instead of expected handle={expectedWindowHandle} before {phase}; aborted."));
+            }
+        }
+
+        // Positive field identity & focus check: when targeting a UIA field, relocate THAT exact original field
+        // and confirm it positively holds keyboard focus (no +/-48px slop and no silent skip when unfocused!).
+        if (targetIdentity != null || expectedFieldEl != null)
+        {
+            UiElementInfo? liveOriginal = null;
+            string relocReason = "original target field no longer exists with matching identity";
+
+            if (targetIdentity != null)
+            {
+                IReadOnlyList<OcrLineInfo> ocrForAnchor = Array.Empty<OcrLineInfo>();
+                if (!string.IsNullOrWhiteSpace(targetIdentity.RequestedNearText) &&
+                    _lastOcrMonitorIndex == mon.Index && _lastOcrLines.Count > 0)
+                {
+                    ocrForAnchor = _lastOcrLines;
+                }
+
+                var (rStatus, rEl, rReason) = RelocateIdentityInSnapshot(
+                    mon, liveUi, ocrForAnchor, targetIdentity, requireForegroundMatch: true);
+                if (rStatus == TargetRelocationStatus.Matched)
+                    liveOriginal = rEl;
+                else
+                    relocReason = rReason;
+            }
+            else if (expectedFieldEl != null)
+            {
+                liveOriginal = FindMatchingIdentityInLiveSnapshot(expectedFieldEl, liveUi.Elements);
+            }
+
+            if (liveOriginal == null)
+            {
+                throw new SafetyAbortException(ErrorResponse(
+                    $"FOCUS_MISMATCH: Original target field could not be verified before {phase} ({relocReason}); aborted."));
+            }
+
+            if (!liveOriginal.HasFocus)
+            {
+                var actualFocused = focusedElements.FirstOrDefault();
+                string actualDesc = actualFocused != null
+                    ? $"{actualFocused.ControlType} \"{actualFocused.Name}\" @({actualFocused.ScreenX},{actualFocused.ScreenY})"
+                    : "none";
+                throw new SafetyAbortException(ErrorResponse(
+                    $"FOCUS_MISMATCH: Original field {liveOriginal.ControlType} \"{liveOriginal.Name}\" does not hold keyboard focus before {phase} (focused: {actualDesc}); aborted."));
+            }
+            return;
+        }
+
+        // Coordinate-only or non-UIA target: require strict bounds containment if any UIA element reports focus (NO +/-48px slop!)
+        if (targetSx.HasValue && targetSy.HasValue && focusedElements.Count > 0)
+        {
+            int sx = targetSx.Value;
+            int sy = targetSy.Value;
+            bool insideAnyFocused = focusedElements.Any(focusedEl =>
+                sx >= focusedEl.ScreenX &&
+                sx <= focusedEl.ScreenX + focusedEl.ScreenW &&
+                sy >= focusedEl.ScreenY &&
+                sy <= focusedEl.ScreenY + focusedEl.ScreenH);
+            if (!insideAnyFocused)
+            {
+                var focusedEl = focusedElements[0];
+                throw new SafetyAbortException(ErrorResponse(
+                    $"FOCUS_MISMATCH: Target point ({sx},{sy}) lies outside focused control {focusedEl.ControlType} \"{focusedEl.Name}\" ({focusedEl.ScreenX},{focusedEl.ScreenY} {focusedEl.ScreenW}x{focusedEl.ScreenH}) before {phase}; aborted."));
             }
         }
     }
@@ -2771,6 +3504,7 @@ public sealed class SessionController : IDisposable
     /// <summary>
     /// Serializes temporary clipboard pastes: snapshots prior user clipboard (falling back to direct typing
     /// when non-text or locked clipboard content cannot be preserved), confirms write readback before Ctrl+V,
+    /// rechecks ownership immediately before Ctrl+V after the settle delay,
     /// and restores prior content ONLY if the clipboard is still owned by this paste operation.
     /// </summary>
     private async Task<bool> TrySerializedSafeClipboardPasteAsync(
@@ -2778,6 +3512,8 @@ public sealed class SessionController : IDisposable
         long expectedWindowHandle,
         int? targetSx,
         int? targetSy,
+        ResolvedTargetIdentity? targetIdentity,
+        UiElementInfo? expectedFieldEl,
         string text,
         CancellationToken ct)
     {
@@ -2792,7 +3528,7 @@ public sealed class SessionController : IDisposable
             }
 
             EnsureSideEffectAuthorized(requireWrite: true);
-            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "writing paste buffer");
+            VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, targetIdentity, expectedFieldEl, "writing paste buffer");
 
             if (!_input.TryWriteClipboardAndConfirm(text, out uint ownedSequence))
             {
@@ -2804,7 +3540,12 @@ public sealed class SessionController : IDisposable
             {
                 await _clock.DelayAsync(18, ct);
                 EnsureSideEffectAuthorized(requireWrite: true);
-                VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "pasting via Ctrl+V");
+                VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, targetIdentity, expectedFieldEl, "pasting via Ctrl+V");
+                if (!_input.IsClipboardOwned(text, ownedSequence))
+                {
+                    throw new SafetyAbortException(ErrorResponse(
+                        "CLIPBOARD_OWNERSHIP_LOST: Clipboard contents changed during paste delay; aborted without sending Ctrl+V or Enter."));
+                }
                 await _input.PressKeysAsync("Ctrl+V", ct);
                 await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 28 : 45, ct);
                 return true;
@@ -2876,6 +3617,7 @@ public sealed class SessionController : IDisposable
     private Func<(int ScreenX, int ScreenY)> BuildPreMouseDownTargetRecheck(
         MonitorInfoDto mon,
         long expectedWindowHandle,
+        ResolvedTargetIdentity? targetIdentity,
         UiElementInfo? expectedElement,
         int initialSx,
         int initialSy,
@@ -2892,34 +3634,171 @@ public sealed class SessionController : IDisposable
                     $"FOCUS_STOLEN: Foreground window changed from handle={expectedWindowHandle} to handle={actualFg} before mouse-down on {targetDesc}; aborted click."));
             }
 
-            if (expectedElement == null)
+            if (targetIdentity == null && expectedElement == null)
             {
                 EnsurePointInsideAuthorizedScope(mon, initialSx, initialSy, targetDesc);
                 return (initialSx, initialSy);
             }
 
-            var liveUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-            if (expectedWindowHandle != 0 && liveUi.ForegroundWindow != null && liveUi.ForegroundWindow.Handle != expectedWindowHandle)
+            var effectiveIdentity = targetIdentity ?? new ResolvedTargetIdentity(
+                SessionId: _currentSessionId,
+                MonitorIndex: mon.Index,
+                OwningWindowHandle: expectedElement!.WindowHandle != 0 ? expectedElement.WindowHandle : expectedWindowHandle,
+                OwningWindowBounds: null,
+                Element: expectedElement,
+                RequestedName: expectedElement.Name,
+                RequestedAutomationId: expectedElement.AutomationId,
+                RequestedControlType: expectedElement.ControlType,
+                RequestedNearText: null,
+                OriginalAnchorRect: null,
+                SiblingsSharedLabel: false,
+                UsedExplicitMatchIndex: false,
+                ExplicitMatchIndex: null);
+
+            // Allow one bounded read-only refresh BEFORE input if the target moved or transiently disappeared,
+            // never crossing a focus change, password prompt, or approval boundary.
+            TargetRelocationStatus lastStatus = TargetRelocationStatus.Missing;
+            string lastReason = "control not found";
+
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                throw new SafetyAbortException(ErrorResponse(
-                    $"FOCUS_STOLEN: Active window changed to \"{liveUi.ForegroundWindow.Title}\" ({liveUi.ForegroundWindow.ProcessName}) before mouse-down on {targetDesc}; aborted click."));
+                EnsureSideEffectAuthorized(requireWrite: true);
+
+                long fgNow = _inspection.GetForegroundWindowHandle();
+                if (expectedWindowHandle != 0 && fgNow != 0 && fgNow != expectedWindowHandle)
+                {
+                    throw new SafetyAbortException(ErrorResponse(
+                        $"FOCUS_STOLEN: Foreground window changed from handle={expectedWindowHandle} to handle={fgNow} before mouse-down on {targetDesc}; aborted click."));
+                }
+
+                var ui = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+                EnsureSideEffectAuthorized(requireWrite: true);
+                if (expectedWindowHandle != 0 && ui.ForegroundWindow != null && ui.ForegroundWindow.Handle != expectedWindowHandle)
+                {
+                    throw new SafetyAbortException(ErrorResponse(
+                        $"FOCUS_STOLEN: Active window changed to \"{ui.ForegroundWindow.Title}\" ({ui.ForegroundWindow.ProcessName}) before mouse-down on {targetDesc}; aborted click."));
+                }
+
+                if (ui.ForegroundWindow is { IsElevated: true } && !Win32.CurrentProcessIsElevated)
+                {
+                    throw new SafetyAbortException(ErrorResponse(
+                        $"UNEXPECTED_ELEVATED_PROMPT: Foreground window \"{ui.ForegroundWindow.Title}\" became elevated before mouse-down; aborted click."));
+                }
+
+                if (ui.Elements.Any(e => string.Equals(e.Value, "[password]", StringComparison.OrdinalIgnoreCase)) &&
+                    !string.Equals(effectiveIdentity.Element.Value, "[password]", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new SafetyAbortException(ErrorResponse(
+                        $"UNEXPECTED_CREDENTIAL_PROMPT: Password prompt appeared before mouse-down on {targetDesc}; aborted click."));
+                }
+
+                IReadOnlyList<OcrLineInfo> ocrForAnchor = Array.Empty<OcrLineInfo>();
+                if (!string.IsNullOrWhiteSpace(effectiveIdentity.RequestedNearText))
+                {
+                    var winRect = ResolveWindowRect(ui, effectiveIdentity.OwningWindowHandle);
+                    var uiaAnchors = CollectScopedAnchors(ui.Elements, Array.Empty<OcrLineInfo>(), effectiveIdentity.RequestedNearText!,
+                        effectiveIdentity.OwningWindowHandle != 0 ? effectiveIdentity.OwningWindowHandle : null, winRect);
+                    if (uiaAnchors.Count == 0 && _lastOcrMonitorIndex == mon.Index && _lastOcrLines.Count > 0)
+                        ocrForAnchor = _lastOcrLines;
+                }
+
+                var (status, liveMatch, reason) = RelocateIdentityInSnapshot(mon, ui, ocrForAnchor, effectiveIdentity, requireForegroundMatch: true);
+                lastStatus = status;
+                lastReason = reason;
+
+                if (status == TargetRelocationStatus.Matched && liveMatch != null)
+                {
+                    int updatedX = liveMatch.CenterScreenX;
+                    int updatedY = liveMatch.CenterScreenY;
+                    EnsurePointInsideAuthorizedScope(mon, updatedX, updatedY, targetDesc);
+                    EnsureSideEffectAuthorized(requireWrite: true);
+                    _lastClickScreenPoint = (updatedX, updatedY);
+                    _lastFocalTargetRect = (liveMatch.ScreenX, liveMatch.ScreenY, liveMatch.ScreenW, liveMatch.ScreenH);
+                    return (updatedX, updatedY);
+                }
+
+                if (status is TargetRelocationStatus.Ambiguous or TargetRelocationStatus.ScopeChanged)
+                    break;
             }
 
-            var liveMatch = FindMatchingIdentityInLiveSnapshot(expectedElement, liveUi.Elements);
-            if (liveMatch == null || double.Hypot(liveMatch.CenterScreenX - initialSx, liveMatch.CenterScreenY - initialSy) > 32.0)
-            {
-                throw new TargetResolutionException(
-                    TargetFailureKind.Stale,
-                    $"Pre-mouse-down recheck aborted click: target {targetDesc} moved or changed identity during cursor approach.");
-            }
-
-            int updatedX = liveMatch.CenterScreenX;
-            int updatedY = liveMatch.CenterScreenY;
-            EnsurePointInsideAuthorizedScope(mon, updatedX, updatedY, targetDesc);
-            _lastClickScreenPoint = (updatedX, updatedY);
-            _lastFocalTargetRect = (liveMatch.ScreenX, liveMatch.ScreenY, liveMatch.ScreenW, liveMatch.ScreenH);
-            return (updatedX, updatedY);
+            TargetFailureKind failKind = lastStatus == TargetRelocationStatus.Ambiguous
+                ? TargetFailureKind.Ambiguous
+                : TargetFailureKind.Stale;
+            throw new TargetResolutionException(
+                failKind,
+                $"Pre-mouse-down recheck aborted click on {targetDesc}: {lastReason}");
         };
+    }
+
+    private BatchObservationPlan BuildBatchObservationPlan(JsonElement? args, IReadOnlyList<JsonElement> steps)
+    {
+        bool screenshotAfter = GetBool(args, "screenshot_after") ?? true;
+        bool includeImage = GetBool(args, "include_image") ?? true;
+        bool changesOnly = GetBool(args, "changes_only") ?? false;
+        bool? explicitOcr = GetBool(args, "ocr");
+        bool? explicitWaitStable = GetBool(args, "wait_stable");
+        bool ocrPermitted = explicitOcr != false && EnableNativeOcr && _inspection.NativeOcrAvailable;
+
+        bool anyStepNeedsOcr = false;
+        bool anyStepVisualChange = false;
+
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var step = steps[i];
+            string act = (GetString(step, "action") ?? string.Empty).Trim().ToLowerInvariant();
+            if (act == "wait_for")
+            {
+                if (!string.IsNullOrWhiteSpace(GetString(step, "text")))
+                    anyStepNeedsOcr = true;
+                if (GetBool(step, "visual_change") ?? false)
+                    anyStepVisualChange = true;
+            }
+            else if (act is "click" or "highlight" or "move" or "drag")
+            {
+                bool hasUiaSel = GetInt(step, "element_id").HasValue ||
+                                 !string.IsNullOrWhiteSpace(GetString(step, "element_name")) ||
+                                 !string.IsNullOrWhiteSpace(GetString(step, "automation_id")) ||
+                                 !string.IsNullOrWhiteSpace(GetString(step, "control_type"));
+                if (!hasUiaSel && (!string.IsNullOrWhiteSpace(GetString(step, "text")) || !string.IsNullOrWhiteSpace(GetString(step, "to_text"))))
+                    anyStepNeedsOcr = true;
+            }
+            else if (act == "type")
+            {
+                bool hasUiaSel = GetInt(step, "element_id").HasValue ||
+                                 !string.IsNullOrWhiteSpace(GetString(step, "element_name")) ||
+                                 !string.IsNullOrWhiteSpace(GetString(step, "automation_id")) ||
+                                 !string.IsNullOrWhiteSpace(GetString(step, "control_type"));
+                if (!hasUiaSel && !string.IsNullOrWhiteSpace(GetString(step, "target_text")))
+                    anyStepNeedsOcr = true;
+            }
+
+            if (TryGetExpectObject(step, out var exp))
+            {
+                if (!string.IsNullOrWhiteSpace(GetString(exp, "text")) ||
+                    !string.IsNullOrWhiteSpace(GetString(exp, "text_absent")))
+                {
+                    anyStepNeedsOcr = true;
+                }
+            }
+        }
+
+        bool isUiaOnlyBatch = !includeImage && explicitOcr != true && !anyStepNeedsOcr && !anyStepVisualChange;
+        bool needsPreBatchVisualBaseline = screenshotAfter && (includeImage || explicitWaitStable == true);
+        bool needsPreBatchOcrSnapshot = screenshotAfter && changesOnly && ocrPermitted && (explicitOcr == true || includeImage || anyStepNeedsOcr);
+        bool needsPostBatchOcr = ocrPermitted && (explicitOcr == true || includeImage || anyStepNeedsOcr);
+        bool needsTrailingVisualSettle = screenshotAfter && (explicitWaitStable ?? (includeImage || !isUiaOnlyBatch));
+
+        return new BatchObservationPlan(
+            ScreenshotAfter: screenshotAfter,
+            IncludeImage: includeImage,
+            ChangesOnly: changesOnly,
+            ExplicitOcr: explicitOcr,
+            OcrPermitted: ocrPermitted,
+            NeedsPreBatchVisualBaseline: needsPreBatchVisualBaseline,
+            NeedsPreBatchOcrSnapshot: needsPreBatchOcrSnapshot,
+            NeedsPostBatchOcr: needsPostBatchOcr,
+            NeedsTrailingVisualSettle: needsTrailingVisualSettle,
+            IsUiaOnlyBatch: isUiaOnlyBatch);
     }
 
     private async Task<IpcResponse> HandleRunActionsAsync(JsonElement? args, CancellationToken ct)
@@ -2928,25 +3807,28 @@ public sealed class SessionController : IDisposable
             return ErrorResponse("BATCH_INVALID: Missing 'steps' array.");
 
         var stepList = stepsEl.EnumerateArray().ToList();
+        bool? explicitOcr = GetBool(args, "ocr");
 
-        // P5.1: Validate the ENTIRE batch's structure, required fields, and allowed operations BEFORE Step 1!
-        string? validationError = ValidateBatchBeforeDispatch(stepList);
+        // P5.1 + P9 Stage 2: Validate the ENTIRE batch's structure, required fields, allowed operations, and option conflicts BEFORE Step 1!
+        string? validationError = ValidateBatchBeforeDispatch(stepList, explicitOcr);
         if (validationError != null)
             return ErrorResponse(validationError);
 
-        bool screenshotAfter = GetBool(args, "screenshot_after") ?? true;
-        bool includeImage = GetBool(args, "include_image") ?? true;
-        bool changesOnly = GetBool(args, "changes_only") ?? false;
+        var plan = BuildBatchObservationPlan(args, stepList);
         int stepDelay = SpeedProfile == SpeedProfile.Hyperdrive ? 12 : 22;
 
         var startMon = GetCurrentMonitor();
-        SettleBaseline? baseline = screenshotAfter ? _inspection.CaptureSettleBaseline(startMon) : null;
-        ScreenCaptureResult? preBatchUiSnapshot = (changesOnly || stepList.Count > 0)
+        SettleBaseline? baseline = plan.NeedsPreBatchVisualBaseline ? _inspection.CaptureSettleBaseline(startMon) : null;
+        ScreenCaptureResult? preBatchUiSnapshot = stepList.Count > 0
             ? _inspection.CaptureUiOnly(startMon, 1280, SpeedProfile, startingElementId: 1)
             : null;
-        List<OcrLineInfo> preBatchOcrSnapshot = (changesOnly && EnableNativeOcr && _inspection.NativeOcrAvailable)
-            ? (await _inspection.CaptureOcrOnlyAsync(startMon, ct)).Lines
-            : new List<OcrLineInfo>();
+        List<OcrLineInfo> preBatchOcrSnapshot = new();
+        if (plan.NeedsPreBatchOcrSnapshot)
+        {
+            var preOcrRes = await _inspection.CaptureOcrOnlyAsync(startMon, ct);
+            if (preOcrRes.Completeness == OcrCompleteness.Complete)
+                preBatchOcrSnapshot = preOcrRes.Lines;
+        }
 
         long workingWindowHandle = preBatchUiSnapshot?.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle();
         bool baselineHadPassword = preBatchUiSnapshot?.Elements.Any(e => string.Equals(e.Value, "[password]", StringComparison.OrdinalIgnoreCase)) ?? false;
@@ -2955,6 +3837,7 @@ public sealed class SessionController : IDisposable
         int pendingVisualWaitMonitorIndex = -1;
         _lastClickScreenPoint = null;
         _lastFocalTargetRect = null;
+        _lastBatchVerifiedUiSnapshot = null;
 
         int executed = 0;
         var completedNums = new List<int>(stepList.Count);
@@ -2962,6 +3845,8 @@ public sealed class SessionController : IDisposable
         bool anyClickInBatch = false;
         string batchTaskPrefix = SanitizeBatchTaskPrefix(GetString(args, "task_label") ?? _currentTaskLabel);
 
+        _activeBatchOcrOverride = plan.ExplicitOcr;
+        _predictor.Clear();
         try
         {
             for (int i = 0; i < stepList.Count; i++)
@@ -2978,13 +3863,43 @@ public sealed class SessionController : IDisposable
                 _activeBatchHudContext = (batchTaskPrefix, stepNum, stepList.Count);
                 _overlay.UpdateActionStatus($"{batchTaskPrefix} · Step {stepNum} of {stepList.Count}: {DescribeBatchStepSafe(action)}");
 
+                // Stage 3: Consume valid read-only next-step prediction hint when all session, generation,
+                // mutation, broker, monitor, and focus checks pass (always revalidated live before any write!).
+                ScreenCaptureResult? stepPrefetch = i == 0 ? preBatchUiSnapshot : null;
+                bool usedPredictionHint = false;
+                if (i > 0)
+                {
+                    var curMonForPred = GetCurrentMonitor();
+                    long liveFgForPred = _inspection.GetForegroundWindowHandle();
+                    long brokerGenForPred = _inspection.ObservationBroker.GetLatestGeneration(curMonForPred.Index);
+                    if (_predictor.TryTakeValidPrediction(
+                            _currentSessionId,
+                            _currentGeneration,
+                            curMonForPred.Index,
+                            liveFgForPred,
+                            stepIndex: i,
+                            out var predEntry,
+                            currentMutationVersion: _screenMutationVersion,
+                            currentBrokerGeneration: brokerGenForPred) &&
+                        EnableNextStepPrediction &&
+                        predEntry != null &&
+                        predEntry.SourceSnapshot != null &&
+                        predEntry.PrecomputedUiaCandidates.Count == 1 &&
+                        action is "click" or "ensure_checked" or "type" or "highlight")
+                    {
+                        stepPrefetch = predEntry.SourceSnapshot;
+                        usedPredictionHint = true;
+                    }
+                }
+
                 // P5.4: Stop before any unexpected modal, login, approval, or elevated prompt!
                 var promptBlock = CheckUnexpectedModalOrPromptBeforeStep(
                     stepIndex: i,
                     action: action,
                     step: step,
                     workingWindowHandle: workingWindowHandle,
-                    baselineHadPassword: baselineHadPassword);
+                    baselineHadPassword: baselineHadPassword,
+                    prefetchedUi: stepPrefetch);
 
                 if (promptBlock != null)
                 {
@@ -2999,8 +3914,8 @@ public sealed class SessionController : IDisposable
                         reason: promptBlock.Value.Reason,
                         safeNextAction: promptBlock.Value.SafeNextAction,
                         focalRect: promptBlock.Value.FocalRect,
-                        screenshotAfter: screenshotAfter,
-                        includeImage: includeImage && !promptBlock.Value.SuppressImage,
+                        screenshotAfter: plan.ScreenshotAfter,
+                        includeImage: plan.IncludeImage && !promptBlock.Value.SuppressImage,
                         anyClickInBatch: anyClickInBatch,
                         ct: ct);
                     _overlay.UpdateActionStatus($"{batchTaskPrefix} · Stopped at {stepNum} of {stepList.Count} ({action})");
@@ -3034,6 +3949,10 @@ public sealed class SessionController : IDisposable
                 }
 
                 _lastFocalTargetRect = null;
+                _lastBatchVerifiedUiSnapshot = null;
+                _stepPrefetchedUiSnapshot = stepPrefetch;
+                _stepUsedPredictionHint = usedPredictionHint;
+                EnsureSideEffectAuthorized(requireWrite: stepIsMutating);
                 IpcResponse res;
                 try
                 {
@@ -3066,12 +3985,20 @@ public sealed class SessionController : IDisposable
                 {
                     res = ErrorResponse(ex.Message);
                 }
+                finally
+                {
+                    _stepPrefetchedUiSnapshot = null;
+                    _stepUsedPredictionHint = false;
+                }
 
                 if ((action == "click" || action == "ensure_checked") && res.Ok && _lastClickScreenPoint.HasValue)
                     anyClickInBatch = true;
 
+                var stepVerifiedUi = res.Ok ? _lastBatchVerifiedUiSnapshot : null;
                 if (action is not ("wait_for" or "wait" or "highlight"))
                     InvalidateLiveCachesAfterMutation();
+                if (res.Ok)
+                    _lastBatchVerifiedUiSnapshot = stepVerifiedUi;
 
                 if (!res.Ok)
                 {
@@ -3090,8 +4017,8 @@ public sealed class SessionController : IDisposable
                         reason: res.Error ?? "Step failed.",
                         safeNextAction: safeNext,
                         focalRect: _lastFocalTargetRect,
-                        screenshotAfter: screenshotAfter,
-                        includeImage: includeImage,
+                        screenshotAfter: plan.ScreenshotAfter,
+                        includeImage: plan.IncludeImage,
                         anyClickInBatch: anyClickInBatch,
                         ct: ct);
                     _overlay.UpdateActionStatus($"{batchTaskPrefix} · Stopped at {stepNum} of {stepList.Count} ({action})");
@@ -3111,27 +4038,24 @@ public sealed class SessionController : IDisposable
                 completedNums.Add(stepNum);
                 summary.AppendLine($"- Step {executed} ({action}): {res.Text}");
 
-                // P6.5: Read-only next-step prediction for step i+1 only (discarded automatically on generation/scope change)
-                if (i + 1 < stepList.Count && _lastUiCapture != null)
+                // Stage 3: Precompute next-step hint ONLY when it can safely survive into step i+1
+                // (skip speculative work after scroll/window/launch/unverified steps or for non-UIA next steps!).
+                if (EnableNextStepPrediction && i + 1 < stepList.Count && !needPostScrollSettle && nextAction != "wait_for")
                 {
-                    var nextStep = stepList[i + 1];
-                    _predictor.PrecomputeForNextStepOnly(
-                        sessionId: _currentSessionId,
-                        uiGeneration: _currentGeneration,
-                        monitorIndex: GetCurrentMonitor().Index,
-                        fgWindowHandle: workingWindowHandle,
+                    TryPrecomputeSafeNextStepHint(
+                        completedAction: action,
                         nextStepIndex: i + 1,
-                        elementName: GetString(nextStep, "element_name"),
-                        automationId: GetString(nextStep, "automation_id"),
-                        controlType: GetString(nextStep, "control_type"),
-                        textQuery: GetString(nextStep, "text") ?? GetString(nextStep, "target_text"),
-                        authorizedUia: _lastUiCapture.Elements,
-                        authorizedOcr: _lastOcrLines);
+                        nextStep: stepList[i + 1],
+                        nextAction: nextAction,
+                        workingWindowHandle: workingWindowHandle,
+                        freshPostStepUi: stepVerifiedUi ?? (action is "wait_for" or "highlight" ? _lastUiCapture : null));
                 }
 
                 // Skip inter-step delay after the final step or immediately before an explicit wait_for
                 if (i + 1 < stepList.Count && nextAction != "wait_for")
                 {
+                    EnsureSideEffectAuthorized(requireWrite: false);
+                    _lastBatchVerifiedUiSnapshot = null;
                     if (needPostScrollSettle)
                     {
                         await _inspection.WaitForVisualStabilityAsync(
@@ -3146,54 +4070,140 @@ public sealed class SessionController : IDisposable
                     {
                         await _clock.DelayAsync(stepDelay, ct);
                     }
+                    EnsureSideEffectAuthorized(requireWrite: false);
                 }
             }
+
+            _overlay.UpdateActionStatus($"{batchTaskPrefix} · Completed {stepList.Count} of {stepList.Count}");
+
+            if (plan.ScreenshotAfter)
+            {
+                if (plan.NeedsTrailingVisualSettle)
+                {
+                    _lastBatchVerifiedUiSnapshot = null;
+                    int minWait = SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 45;
+                    int defaultMax = SpeedProfile == SpeedProfile.Hyperdrive ? 750 : 1100;
+                    int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? defaultMax, 200, 6000);
+                    await _inspection.WaitForVisualStabilityAsync(GetCurrentMonitor(), minWait, maxWait, ct, baseline, SpeedProfile);
+                }
+                else if (plan.IncludeImage || (!plan.IsUiaOnlyBatch && _lastBatchVerifiedUiSnapshot == null))
+                {
+                    _lastBatchVerifiedUiSnapshot = null;
+                    await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 55, ct);
+                }
+
+                if (plan.ChangesOnly && !plan.IncludeImage)
+                {
+                    string diffText = await BuildCompactChangesOnlySummaryAsync(
+                        GetCurrentMonitor(),
+                        preBatchUiSnapshot,
+                        preBatchOcrSnapshot,
+                        allowOcr: plan.NeedsPostBatchOcr,
+                        reusableFreshUi: _lastBatchVerifiedUiSnapshot,
+                        ct: ct);
+                    return OkResponse($"Completed {executed} batched actions:\n{summary}\n---\n{diffText}".TrimEnd());
+                }
+
+                // Single final observation builds image + annotations + IDs + optional compact diff together!
+                var screen = await HandleSeeScreenAsync(
+                    args,
+                    ct,
+                    skipWaitStable: true,
+                    lastClickMarker: anyClickInBatch ? _lastClickScreenPoint : null,
+                    isFollowUpCapture: true,
+                    followUpChangesOnlyBaseline: plan.ChangesOnly ? (preBatchUiSnapshot, preBatchOcrSnapshot) : null);
+                if (screen.Ok)
+                {
+                    screen.Text = $"Completed {executed} batched actions:\n{summary}\n---\n{screen.Text}";
+                }
+                return screen;
+            }
+
+            return OkResponse($"Completed {executed} batched actions:\n{summary}".TrimEnd());
         }
         finally
         {
             _activeBatchHudContext = null;
+            _activeBatchOcrOverride = null;
+            _stepPrefetchedUiSnapshot = null;
+            _stepUsedPredictionHint = false;
+            _lastBatchVerifiedUiSnapshot = null;
+            _predictor.Clear();
         }
-
-        _overlay.UpdateActionStatus($"{batchTaskPrefix} · Completed {stepList.Count} of {stepList.Count}");
-
-        if (screenshotAfter)
-        {
-            bool waitStable = GetBool(args, "wait_stable") ?? true;
-            if (waitStable)
-            {
-                int minWait = SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 45;
-                int defaultMax = SpeedProfile == SpeedProfile.Hyperdrive ? 750 : 1100;
-                int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? defaultMax, 200, 6000);
-                await _inspection.WaitForVisualStabilityAsync(GetCurrentMonitor(), minWait, maxWait, ct, baseline, SpeedProfile);
-            }
-            else
-            {
-                await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 55, ct);
-            }
-
-            if (changesOnly && !includeImage)
-            {
-                string diffText = await BuildCompactChangesOnlySummaryAsync(GetCurrentMonitor(), preBatchUiSnapshot, preBatchOcrSnapshot, ct);
-                return OkResponse($"Completed {executed} batched actions:\n{summary}\n---\n{diffText}".TrimEnd());
-            }
-
-            var screen = await HandleSeeScreenAsync(args, ct, skipWaitStable: true, lastClickMarker: anyClickInBatch ? _lastClickScreenPoint : null, isFollowUpCapture: true);
-            if (changesOnly && screen.Ok)
-            {
-                string diffText = await BuildCompactChangesOnlySummaryAsync(GetCurrentMonitor(), preBatchUiSnapshot, preBatchOcrSnapshot, ct);
-                screen.Text = $"Completed {executed} batched actions:\n{summary}\n---\n{diffText}";
-            }
-            else if (screen.Ok)
-            {
-                screen.Text = $"Completed {executed} batched actions:\n{summary}\n---\n{screen.Text}";
-            }
-            return screen;
-        }
-
-        return OkResponse($"Completed {executed} batched actions:\n{summary}".TrimEnd());
     }
 
-    private string? ValidateBatchBeforeDispatch(IReadOnlyList<JsonElement> steps)
+    private void TryPrecomputeSafeNextStepHint(
+        string completedAction,
+        int nextStepIndex,
+        JsonElement nextStep,
+        string? nextAction,
+        long workingWindowHandle,
+        ScreenCaptureResult? freshPostStepUi)
+    {
+        if (freshPostStepUi == null || State != SessionState.Active)
+            return;
+
+        if (completedAction is "scroll" or "windows" or "window" or "launch_app" or "press_keys" or "keys" or "move" or "drag" or "wait")
+            return;
+
+        if (nextAction is not ("click" or "ensure_checked" or "type" or "highlight"))
+            return;
+
+        if (GetInt(nextStep, "element_id").HasValue)
+            return;
+
+        string? nextElName = GetString(nextStep, "element_name");
+        string? nextAutoId = GetString(nextStep, "automation_id");
+        string? nextCtrlType = GetString(nextStep, "control_type");
+        if (string.IsNullOrWhiteSpace(nextElName) &&
+            string.IsNullOrWhiteSpace(nextAutoId) &&
+            string.IsNullOrWhiteSpace(nextCtrlType))
+        {
+            return;
+        }
+
+        var curMon = GetCurrentMonitor();
+        if (freshPostStepUi.Monitor.Index != curMon.Index)
+            return;
+
+        // Never precompute over elevated, password, or unexpected-modal snapshots!
+        var fg = freshPostStepUi.ForegroundWindow;
+        if (fg != null && fg.IsElevated && !Win32.CurrentProcessIsElevated)
+            return;
+        if (workingWindowHandle != 0 && fg != null && fg.Handle != workingWindowHandle)
+            return;
+        if (freshPostStepUi.Elements.Any(e => string.Equals(e.Value, "[password]", StringComparison.OrdinalIgnoreCase)))
+            return;
+        if (fg != null && CredentialOrApprovalTitleCues.Any(cue => fg.Title.Contains(cue, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        string? nextNearText = GetString(nextStep, "near_text");
+        if (!string.IsNullOrWhiteSpace(nextNearText))
+        {
+            var fgBounds = fg != null ? ToWindowRect(fg) : _inspection.GetForegroundBoundsOnMonitor(curMon);
+            var uiaAnchors = CollectStrictAnchors(freshPostStepUi.Elements, Array.Empty<OcrLineInfo>(), nextNearText!, workingWindowHandle, fgBounds);
+            if (uiaAnchors.Count != 1)
+                return;
+        }
+
+        _predictor.PrecomputeForNextStepOnly(
+            sessionId: _currentSessionId,
+            uiGeneration: _currentGeneration,
+            monitorIndex: curMon.Index,
+            fgWindowHandle: workingWindowHandle,
+            nextStepIndex: nextStepIndex,
+            elementName: nextElName,
+            automationId: nextAutoId,
+            controlType: nextCtrlType,
+            textQuery: null,
+            authorizedUia: freshPostStepUi.Elements,
+            authorizedOcr: Array.Empty<OcrLineInfo>(),
+            mutationVersion: _screenMutationVersion,
+            brokerGeneration: _inspection.ObservationBroker.GetLatestGeneration(curMon.Index),
+            sourceSnapshot: freshPostStepUi);
+    }
+
+    private string? ValidateBatchBeforeDispatch(IReadOnlyList<JsonElement> steps, bool? explicitOcr = null)
     {
         if (steps.Count == 0)
             return "BATCH_INVALID: 'steps' array must contain at least one step.";
@@ -3218,6 +4228,13 @@ public sealed class SessionController : IDisposable
             {
                 string? expErr = ValidateExpectObject(expectEl, num);
                 if (expErr != null) return expErr;
+
+                if (explicitOcr == false &&
+                    (!string.IsNullOrWhiteSpace(GetString(expectEl, "text")) ||
+                     !string.IsNullOrWhiteSpace(GetString(expectEl, "text_absent"))))
+                {
+                    return $"BATCH_INVALID: Step {num} 'expect' requires OCR text verification, which conflicts with explicit ocr=false.";
+                }
             }
             else if (step.TryGetProperty("expect", out var rawExp) && rawExp.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
             {
@@ -3237,12 +4254,14 @@ public sealed class SessionController : IDisposable
                     if (!desired.HasValue)
                         return $"BATCH_INVALID: Step {num} ('ensure_checked') requires boolean field 'checked' (true or false).";
 
-                    bool hasControlSelector = GetInt(step, "element_id").HasValue ||
+                    bool hasControlSelector = GetInt(step, "element_id") is > 0 ||
                                               !string.IsNullOrWhiteSpace(GetString(step, "element_name")) ||
                                               !string.IsNullOrWhiteSpace(GetString(step, "automation_id")) ||
                                               !string.IsNullOrWhiteSpace(GetString(step, "control_type"));
                     if (!hasControlSelector)
                         return $"BATCH_INVALID: Step {num} ('ensure_checked') requires a UIA control selector (element_name, element_id, automation_id, or control_type).";
+                    if (HasExplicitProperty(step, "match_index") && (GetInt(step, "match_index") is null or < 0))
+                        return $"BATCH_INVALID: Step {num} ('ensure_checked') 'match_index' must be a non-negative integer.";
                     break;
                 }
 
@@ -3250,7 +4269,11 @@ public sealed class SessionController : IDisposable
                 case "highlight":
                 {
                     if (!HasTargetPoint(step))
-                        return $"BATCH_INVALID: Step {num} ('{action}') requires a target (element_id, element_name, automation_id, control_type, text, or x+y).";
+                        return $"BATCH_INVALID: Step {num} ('{action}') requires a non-empty target (element_id, element_name, automation_id, control_type, text, or x+y).";
+                    if (HasExplicitProperty(step, "element_id") && (GetInt(step, "element_id") is null or <= 0))
+                        return $"BATCH_INVALID: Step {num} ('{action}') 'element_id' must be a positive integer.";
+                    if (HasExplicitProperty(step, "match_index") && (GetInt(step, "match_index") is null or < 0))
+                        return $"BATCH_INVALID: Step {num} ('{action}') 'match_index' must be a non-negative integer.";
                     int? clicks = GetInt(step, "clicks");
                     if (clicks.HasValue && (clicks.Value < 1 || clicks.Value > 3))
                         return $"BATCH_INVALID: Step {num} ('click') 'clicks' must be 1, 2, or 3.";
@@ -3269,7 +4292,7 @@ public sealed class SessionController : IDisposable
                 case "drag":
                 {
                     if (!HasTargetPoint(step))
-                        return $"BATCH_INVALID: Step {num} ('{action}') requires a start target.";
+                        return $"BATCH_INVALID: Step {num} ('{action}') requires a non-empty start target.";
                     bool isDrag = action == "drag" || (GetBool(step, "drag") ?? false) ||
                                   HasExplicitProperty(step, "to_x") || HasExplicitProperty(step, "to_y") ||
                                   HasExplicitProperty(step, "to_element_id") ||
@@ -3281,13 +4304,13 @@ public sealed class SessionController : IDisposable
                         bool hasToY = HasExplicitProperty(step, "to_y");
                         if (hasToX != hasToY)
                             return $"BATCH_INVALID: Step {num} ('{action}') must provide both 'to_x' and 'to_y'.";
-                        bool hasDest = GetInt(step, "to_element_id").HasValue ||
+                        bool hasDest = GetInt(step, "to_element_id") is > 0 ||
                                        !string.IsNullOrWhiteSpace(GetString(step, "to_element_name")) ||
                                        !string.IsNullOrWhiteSpace(GetString(step, "to_automation_id")) ||
                                        !string.IsNullOrWhiteSpace(GetString(step, "to_text")) ||
-                                       (hasToX && hasToY);
+                                       (GetInt(step, "to_x").HasValue && GetInt(step, "to_y").HasValue);
                         if (!hasDest)
-                            return $"BATCH_INVALID: Step {num} ('drag') requires a destination target (to_element_id, to_element_name, to_text, or to_x+to_y).";
+                            return $"BATCH_INVALID: Step {num} ('drag') requires a non-empty destination target (to_element_id, to_element_name, to_text, or to_x+to_y).";
                     }
                     break;
                 }
@@ -3298,6 +4321,13 @@ public sealed class SessionController : IDisposable
                                        (step.TryGetProperty("text_to_type", out var t2) && t2.ValueKind == JsonValueKind.String);
                     if (!hasTextProp)
                         return $"BATCH_INVALID: Step {num} ('type') requires string field 'text'.";
+                    foreach (string selKey in new[] { "element_name", "automation_id", "target_text", "control_type" })
+                    {
+                        if (step.TryGetProperty(selKey, out var sv) && sv.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(sv.GetString()))
+                            return $"BATCH_INVALID: Step {num} ('type') has empty selector '{selKey}'.";
+                    }
+                    if (HasExplicitProperty(step, "element_id") && (GetInt(step, "element_id") is null or <= 0))
+                        return $"BATCH_INVALID: Step {num} ('type') 'element_id' must be a positive integer.";
                     break;
                 }
 
@@ -3344,15 +4374,18 @@ public sealed class SessionController : IDisposable
 
                 case "wait_for":
                 {
+                    string? waitText = GetString(step, "text");
                     bool hasCond = !string.IsNullOrWhiteSpace(GetString(step, "window_title")) ||
                                    !string.IsNullOrWhiteSpace(GetString(step, "process_name")) ||
                                    !string.IsNullOrWhiteSpace(GetString(step, "element_name")) ||
                                    !string.IsNullOrWhiteSpace(GetString(step, "automation_id")) ||
                                    !string.IsNullOrWhiteSpace(GetString(step, "control_type")) ||
-                                   !string.IsNullOrWhiteSpace(GetString(step, "text")) ||
+                                   !string.IsNullOrWhiteSpace(waitText) ||
                                    (GetBool(step, "visual_change") ?? false);
                     if (!hasCond)
                         return $"BATCH_INVALID: Step {num} ('wait_for') requires at least one wait condition.";
+                    if (explicitOcr == false && !string.IsNullOrWhiteSpace(waitText))
+                        return $"BATCH_INVALID: Step {num} ('wait_for') requires OCR text matching, which conflicts with explicit ocr=false.";
                     break;
                 }
 
@@ -3524,8 +4557,10 @@ public sealed class SessionController : IDisposable
         bool directUia = GetBool(step, "direct_uia") ?? false;
         var mon = GetCurrentMonitor();
 
-        // 1. Resolve unique UIA control in scope (allowing 1 bounded read-only refresh if initially missing)
-        var targetEl = await ResolveUniqueUiaControlForEnsureAsync(mon, step, ct);
+        // 1. Resolve unique UIA control with full original scope & sibling metadata (allowing 1 bounded read-only refresh if initially missing)
+        var (targetIdentity, resolvedSnap) = await ResolveUniqueUiaControlForEnsureAsync(mon, step, ct);
+        var targetEl = targetIdentity.Element;
+        _lastResolvedTargetIdentity = targetIdentity;
         _lastFocalTargetRect = (targetEl.ScreenX, targetEl.ScreenY, targetEl.ScreenW, targetEl.ScreenH);
         string controlLabel = $"{targetEl.ControlType} \"{targetEl.Name}\"";
 
@@ -3540,13 +4575,35 @@ public sealed class SessionController : IDisposable
                 $"UNKNOWN_TOGGLE_STATE: {controlLabel} does not expose a known UIA ToggleState or SelectionItem state; stopped without clicking.");
         }
 
-        // 2. Skip already-satisfied goal with ZERO clicks!
+        // 2. Skip already-satisfied goal with ZERO clicks (live-revalidating first if resolved from a prediction hint!)
         if (initialChecked == desiredChecked)
         {
-            UpdateBatchVerificationHudIfActive();
-            string stateWord = desiredChecked ? "checked" : "unchecked";
-            Log("VERIFY", $"Skipped {controlLabel} (already {stateWord})");
-            return OkResponse($"[skipped_already_satisfied] {controlLabel} is already {stateWord}.");
+            if (_stepUsedPredictionHint)
+            {
+                var (liveStat, liveEl, liveUi, _) = await RelocateTargetInLiveSnapshotAsync(
+                    mon, targetIdentity, allowOcrForAnchor: IsOcrPermitted(), requireForegroundMatch: true, ct);
+                if (liveStat == TargetRelocationStatus.Matched && liveEl != null &&
+                    TryReadKnownCheckedState(liveEl, out bool liveChecked, out bool liveIndet) && !liveIndet)
+                {
+                    resolvedSnap = liveUi;
+                    targetEl = liveEl;
+                    targetIdentity = targetIdentity with { Element = liveEl };
+                    initialChecked = liveChecked;
+                }
+                else
+                {
+                    initialChecked = !desiredChecked; // Fall through to live recheck / toggle or fail cleanly
+                }
+            }
+
+            if (initialChecked == desiredChecked)
+            {
+                _lastBatchVerifiedUiSnapshot = resolvedSnap;
+                UpdateBatchVerificationHudIfActive();
+                string stateWord = desiredChecked ? "checked" : "unchecked";
+                Log("VERIFY", $"Skipped {controlLabel} (already {stateWord})");
+                return OkResponse($"[skipped_already_satisfied] {controlLabel} is already {stateWord}.");
+            }
         }
 
         // 3. Subscribe to UIA & display changes BEFORE dispatch, apply ONE permitted action, immediately recheck, then wait with bounded polling fallback!
@@ -3554,7 +4611,7 @@ public sealed class SessionController : IDisposable
         EnsurePointInsideAuthorizedScope(mon, targetEl.CenterScreenX, targetEl.CenterScreenY, controlLabel);
 
         using var dispScope = _inspection.ObservationBroker.SubscribeScoped(mon.Index);
-        using var uiaSub = _inspection.SubscribeUiaChanges(mon, targetEl.WindowHandle != 0 ? targetEl.WindowHandle : null);
+        using var uiaSub = _inspection.SubscribeUiaChanges(mon, targetIdentity.OwningWindowHandle != 0 ? targetIdentity.OwningWindowHandle : null);
 
         int sx = targetEl.CenterScreenX;
         int sy = targetEl.CenterScreenY;
@@ -3562,17 +4619,27 @@ public sealed class SessionController : IDisposable
         UpdateHudStatusRespectingBatch($"Set {controlLabel} → {(desiredChecked ? "checked" : "unchecked")}");
         _overlay.ShowHighlightBox(targetEl.ScreenX, targetEl.ScreenY, targetEl.ScreenW, targetEl.ScreenH, controlLabel, 700);
 
+        var ensureRecheck = BuildPreMouseDownTargetRecheck(mon, targetIdentity.OwningWindowHandle, targetIdentity, targetEl, sx, sy, controlLabel);
         bool invokedDirect = false;
-        if (directUia && _inspection.TryDirectInvoke(sx, sy, out string pat))
+        if (directUia)
         {
-            invokedDirect = true;
-            _overlay.ShowClickRipple(sx, sy, $"{pat} {controlLabel}");
-            Log("UIA", $"Direct UIA3 {pat} on {controlLabel} ({sx},{sy})");
+            EnsureSideEffectAuthorized(requireWrite: true);
+            var (rx, ry) = ensureRecheck();
+            sx = rx;
+            sy = ry;
+            EnsureSideEffectAuthorized(requireWrite: true);
+            if (_inspection.TryDirectInvoke(sx, sy, out string pat))
+            {
+                invokedDirect = true;
+                _overlay.ShowClickRipple(sx, sy, $"{pat} {controlLabel}");
+                Log("UIA", $"Direct UIA3 {pat} on {controlLabel} ({sx},{sy})");
+            }
         }
-        else
+
+        if (!invokedDirect)
         {
+            EnsureSideEffectAuthorized(requireWrite: true);
             Log("CLICK", $"Toggle {controlLabel} at screen ({sx},{sy})");
-            long expectedWin = targetEl.WindowHandle != 0 ? targetEl.WindowHandle : _inspection.GetForegroundWindowHandle();
             await _input.ClickAsync(
                 sx,
                 sy,
@@ -3581,7 +4648,7 @@ public sealed class SessionController : IDisposable
                 null,
                 ct,
                 targetSize: (targetEl.ScreenW, targetEl.ScreenH),
-                preMouseDownRecheck: BuildPreMouseDownTargetRecheck(mon, expectedWin, targetEl, sx, sy, controlLabel));
+                preMouseDownRecheck: ensureRecheck);
             if (_lastClickScreenPoint.HasValue)
             {
                 sx = _lastClickScreenPoint.Value.ScreenX;
@@ -3593,27 +4660,36 @@ public sealed class SessionController : IDisposable
         InvalidateLiveCachesAfterMutation();
         UpdateBatchVerificationHudIfActive();
 
-        // 4. Immediate state recheck + coalesced event/polling wait within timeout_ms (NEVER re-clicking!)
+        // 4. After possible dispatch, ONLY observe: verify the SAME control in the original scope + row anchor (NEVER re-click or switch rows!)
         long startMs = _clock.ElapsedMs;
         long deadlineMs = startMs + timeoutMs;
         int pollMs = SpeedProfile == SpeedProfile.Hyperdrive ? 40 : 65;
         string lastObservedState = targetEl.ToggleState ?? (targetEl.IsSelected?.ToString() ?? "unknown");
+        TargetRelocationStatus lastRelocStatus = TargetRelocationStatus.Matched;
+        bool allowAnchorOcr = IsOcrPermitted();
 
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var refreshed = TryRelocateSameUiaControlInScope(mon, step, targetEl, out var liveOcr);
-            _ = liveOcr;
+            EnsureSideEffectAuthorized(requireWrite: false);
 
-            if (refreshed != null)
+            var (relocStatus, refreshed, refreshedUi, relocReason) = await RelocateTargetInLiveSnapshotAsync(
+                mon, targetIdentity, allowOcrForAnchor: allowAnchorOcr, requireForegroundMatch: false, ct,
+                requireCorroborationWhenNoIds: true);
+            lastRelocStatus = relocStatus;
+
+            if (relocStatus == TargetRelocationStatus.Matched && refreshed != null)
             {
                 _lastFocalTargetRect = (refreshed.ScreenX, refreshed.ScreenY, refreshed.ScreenW, refreshed.ScreenH);
                 lastObservedState = refreshed.ToggleState ?? (refreshed.IsSelected.HasValue ? (refreshed.IsSelected.Value ? "selected" : "unselected") : "unknown");
 
                 if (TryReadKnownCheckedState(refreshed, out bool nowChecked, out bool nowIndet))
                 {
-                    if (nowChecked == desiredChecked)
+                    if (nowChecked == desiredChecked && _clock.ElapsedMs <= deadlineMs)
                     {
+                        ct.ThrowIfCancellationRequested();
+                        EnsureSideEffectAuthorized(requireWrite: false);
+                        _lastBatchVerifiedUiSnapshot = refreshedUi;
                         string wantWord = desiredChecked ? "checked" : "unchecked";
                         return OkResponse(
                             $"[verified] {controlLabel} verified {wantWord} in {_clock.ElapsedMs - startMs}ms ({(invokedDirect ? "direct UIA3" : "1 click")}).");
@@ -3627,29 +4703,43 @@ public sealed class SessionController : IDisposable
             }
             else
             {
-                lastObservedState = "control disappeared or moved out of scope";
+                lastObservedState = relocReason;
             }
 
             long rem = deadlineMs - _clock.ElapsedMs;
             if (rem <= 0) break;
-            await uiaSub.WaitForSignalOrPollSliceAsync(_clock, (int)Math.Min(pollMs, rem), ct);
+            await CoalescedChangeSubscription.WaitForAnySignalOrPollSliceAsync(
+                _clock, uiaSub, dispScope, (int)Math.Min(pollMs, rem), ct);
         }
 
+        string code = lastRelocStatus switch
+        {
+            TargetRelocationStatus.Ambiguous => "TARGET_AMBIGUOUS",
+            TargetRelocationStatus.Stale or TargetRelocationStatus.ScopeChanged => "TARGET_STALE",
+            _ => "POSTCONDITION_FAILED"
+        };
         return ErrorResponse(
-            $"POSTCONDITION_FAILED: {controlLabel} did not transition to {(desiredChecked ? "checked" : "unchecked")} within {timeoutMs}ms after 1 action (observed state: {lastObservedState}). Did NOT click a second time.");
+            $"{code}: {controlLabel} could not be verified as {(desiredChecked ? "checked" : "unchecked")} within {timeoutMs}ms after 1 action (observed: {lastObservedState}). Did NOT click a second time.");
     }
 
-    private async Task<UiElementInfo> ResolveUniqueUiaControlForEnsureAsync(MonitorInfoDto mon, JsonElement step, CancellationToken ct)
+    private async Task<(ResolvedTargetIdentity Identity, ScreenCaptureResult Snapshot)> ResolveUniqueUiaControlForEnsureAsync(MonitorInfoDto mon, JsonElement step, CancellationToken ct)
     {
         int? elId = GetInt(step, "element_id");
         if (elId.HasValue)
         {
             var (sx, sy, _, _) = await ResolveAndVerifyElementIdAsync(mon, elId.Value, ct);
             var live = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+            if (_lastResolvedTargetIdentity != null)
+                return (_lastResolvedTargetIdentity, live);
             var found = FindClosestElementAtPoint(live.Elements, sx, sy);
             if (found == null)
                 throw new TargetResolutionException(TargetFailureKind.Stale, $"Element ID [{elId.Value}] could not be matched to a live UIA control.");
-            return found;
+            long ownerHandle = found.WindowHandle != 0 ? found.WindowHandle : (live.ForegroundWindow?.Handle ?? 0);
+            int sibCount = CountSameLabelSiblings(live.Elements, found, ownerHandle);
+            return (new ResolvedTargetIdentity(
+                _currentSessionId, mon.Index, ownerHandle, ResolveWindowRect(live, ownerHandle),
+                found, found.Name, found.AutomationId, found.ControlType, null, null,
+                SiblingsSharedLabel: sibCount > 1, UsedExplicitMatchIndex: false, ExplicitMatchIndex: null), live);
         }
 
         string? elName = GetString(step, "element_name");
@@ -3661,20 +4751,32 @@ public sealed class SessionController : IDisposable
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            var ui = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-            IReadOnlyList<OcrLineInfo> ocr = Array.Empty<OcrLineInfo>();
-            if (!string.IsNullOrWhiteSpace(nearText) && EnableNativeOcr && _inspection.NativeOcrAvailable)
-            {
-                ocr = (await _inspection.CaptureOcrOnlyAsync(mon, ct)).Lines;
-            }
-
+            var ui = attempt == 0
+                ? ConsumePrefetchedOrCaptureUi(mon)
+                : _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
             long fgHandle = ui.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle();
             var fgBounds = _inspection.GetForegroundBoundsOnMonitor(mon);
 
+            IReadOnlyList<OcrLineInfo> ocr = Array.Empty<OcrLineInfo>();
             (int ScreenX, int ScreenY, int ScreenW, int ScreenH)? uniqueAnchor = null;
+
             if (!string.IsNullOrWhiteSpace(nearText))
             {
-                var anchors = CollectStrictAnchors(ui.Elements, ocr, nearText, fgHandle, fgBounds);
+                // UIA first for row anchor; invoke OCR only when UIA does not locate the anchor and OCR is permitted
+                var anchors = CollectStrictAnchors(ui.Elements, Array.Empty<OcrLineInfo>(), nearText, fgHandle, fgBounds);
+                if (anchors.Count == 0 && IsOcrPermitted())
+                {
+                    var ocrRes = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+                    if (ocrRes.Completeness == OcrCompleteness.Complete)
+                    {
+                        ocr = ocrRes.Lines;
+                        _lastOcrLines = ocr.ToList();
+                        _lastOcrMonitorIndex = mon.Index;
+                        _lastOcrCaptureMs = _clock.ElapsedMs;
+                        anchors = CollectStrictAnchors(ui.Elements, ocr, nearText, fgHandle, fgBounds);
+                    }
+                }
+
                 if (anchors.Count == 0)
                 {
                     if (attempt == 0) { await _clock.DelayAsync(15, ct); continue; }
@@ -3683,12 +4785,14 @@ public sealed class SessionController : IDisposable
                 }
                 if (anchors.Count > 1)
                 {
+                    _lastFocalTargetRect = ComputeUnionRect(anchors.Select(a => (a.ScreenX, a.ScreenY, a.ScreenW, a.ScreenH)));
                     throw new TargetResolutionException(TargetFailureKind.Ambiguous, $"Anchor near_text=\"{nearText}\" matched {anchors.Count} rows on Monitor {mon.Index}.");
                 }
                 uniqueAnchor = anchors[0];
             }
 
-            var matches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, elName, autoId, controlType);
+            var allWindowMatches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, elName, autoId, controlType);
+            var matches = allWindowMatches;
             if (!uniqueAnchor.HasValue && matches.Count > 1)
             {
                 var inFg = matches.Where(e => (fgHandle != 0 && e.WindowHandle == fgHandle) || IsInsideRect(e.CenterScreenX, e.CenterScreenY, fgBounds)).ToList();
@@ -3708,47 +4812,284 @@ public sealed class SessionController : IDisposable
                 throw new TargetResolutionException(TargetFailureKind.NotFound, $"No UIA control matched name='{elName}' automation_id='{autoId}' control_type='{controlType}'. {safe}");
             }
 
+            UiElementInfo chosen;
             if (explicitMatchIdx.HasValue)
             {
                 if (explicitMatchIdx.Value < 0 || explicitMatchIdx.Value >= matches.Count)
                     throw new TargetResolutionException(TargetFailureKind.NotFound, $"match_index={explicitMatchIdx.Value} is out of range for {matches.Count} candidate(s).");
-                return matches[explicitMatchIdx.Value];
+                chosen = matches[explicitMatchIdx.Value];
             }
-
-            if (matches.Count > 1)
+            else
             {
-                throw new TargetResolutionException(TargetFailureKind.Ambiguous, $"Matched {matches.Count} duplicate UIA controls for '{elName ?? controlType}'. Supply a unique near_text anchor, automation_id, or explicit match_index.");
+                if (matches.Count > 1)
+                {
+                    _lastFocalTargetRect = ComputeUnionRect(matches.Select(m => (m.ScreenX, m.ScreenY, m.ScreenW, m.ScreenH)));
+                    throw new TargetResolutionException(TargetFailureKind.Ambiguous, $"Matched {matches.Count} duplicate UIA controls for '{elName ?? controlType}'. Supply a unique near_text anchor, automation_id, or explicit match_index.");
+                }
+                chosen = matches[0];
             }
 
-            return matches[0];
+            long ownerHandle = chosen.WindowHandle != 0 ? chosen.WindowHandle : fgHandle;
+            var ownerBounds = ResolveWindowRect(ui, ownerHandle) ?? fgBounds;
+            AnchorEvidence? preDispatchAnchor = null;
+            if (!string.IsNullOrWhiteSpace(nearText))
+            {
+                preDispatchAnchor = ResolveUniqueIndependentAnchor(ui.Elements, ocr, nearText!, ownerHandle, ownerBounds, chosen);
+                if (preDispatchAnchor == null)
+                {
+                    throw new TargetResolutionException(
+                        TargetFailureKind.Ambiguous,
+                        $"Anchor near_text=\"{nearText}\" only matched target control {chosen.ControlType} \"{chosen.Name}\" itself (or did not independently align with its row); supply an independent row/container label.");
+                }
+            }
+
+            int siblingCount = CountSameLabelSiblings(ui.Elements, chosen, ownerHandle);
+            return (new ResolvedTargetIdentity(
+                SessionId: _currentSessionId,
+                MonitorIndex: mon.Index,
+                OwningWindowHandle: ownerHandle,
+                OwningWindowBounds: ownerBounds,
+                Element: chosen,
+                RequestedName: elName,
+                RequestedAutomationId: autoId,
+                RequestedControlType: controlType,
+                RequestedNearText: nearText,
+                OriginalAnchorRect: preDispatchAnchor?.Rect ?? uniqueAnchor,
+                SiblingsSharedLabel: siblingCount > 1 || allWindowMatches.Count > 1,
+                UsedExplicitMatchIndex: explicitMatchIdx.HasValue,
+                ExplicitMatchIndex: explicitMatchIdx,
+                PreDispatchAnchor: preDispatchAnchor), ui);
         }
 
         throw new TargetResolutionException(TargetFailureKind.NotFound, "Control could not be resolved.");
     }
 
-    private UiElementInfo? TryRelocateSameUiaControlInScope(
+    private static (int X, int Y, int W, int H)? ComputeUnionRect(IEnumerable<(int X, int Y, int W, int H)> rects)
+    {
+        int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
+        bool any = false;
+        foreach (var r in rects)
+        {
+            any = true;
+            if (r.X < minX) minX = r.X;
+            if (r.Y < minY) minY = r.Y;
+            int rx = r.X + Math.Max(1, r.W);
+            int ry = r.Y + Math.Max(1, r.H);
+            if (rx > maxX) maxX = rx;
+            if (ry > maxY) maxY = ry;
+        }
+        return any ? (minX, minY, Math.Max(1, maxX - minX), Math.Max(1, maxY - minY)) : null;
+    }
+
+    private static int CountSameLabelSiblings(IReadOnlyList<UiElementInfo> elements, UiElementInfo target, long owningWindowHandle)
+    {
+        string normName = TargetResolutionEngine.NormalizeSemanticLabel(target.Name);
+        return elements.Count(e =>
+            e.ControlType.Equals(target.ControlType, StringComparison.OrdinalIgnoreCase) &&
+            (owningWindowHandle == 0 || e.WindowHandle == 0 || e.WindowHandle == owningWindowHandle) &&
+            TargetResolutionEngine.NormalizeSemanticLabel(e.Name) == normName);
+    }
+
+    private static Win32.RECT? ResolveWindowRect(ScreenCaptureResult ui, long windowHandle)
+    {
+        if (windowHandle != 0)
+        {
+            var win = ui.Windows.FirstOrDefault(w => w.Handle == windowHandle && !w.IsMinimized);
+            if (win != null) return ToWindowRect(win);
+            if (ui.ForegroundWindow != null && ui.ForegroundWindow.Handle == windowHandle && !ui.ForegroundWindow.IsMinimized)
+                return ToWindowRect(ui.ForegroundWindow);
+        }
+        return ui.ForegroundWindow != null && !ui.ForegroundWindow.IsMinimized
+            ? ToWindowRect(ui.ForegroundWindow)
+            : null;
+    }
+
+    private static bool ElementsHaveCompatibleIdentity(
+        UiElementInfo expected,
+        UiElementInfo candidate,
+        string? reqName = null,
+        string? reqAid = null,
+        string? reqControlType = null)
+    {
+        if (!candidate.ControlType.Equals(expected.ControlType, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrWhiteSpace(reqControlType) &&
+            !candidate.ControlType.Equals(reqControlType.Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (expected.WindowHandle != 0 && candidate.WindowHandle != expected.WindowHandle)
+            return false;
+
+        string expName = TargetResolutionEngine.NormalizeSemanticLabel(expected.Name);
+        string candName = TargetResolutionEngine.NormalizeSemanticLabel(candidate.Name);
+        if (candName != expName)
+            return false;
+        if (!string.IsNullOrWhiteSpace(reqName) && candName != TargetResolutionEngine.NormalizeSemanticLabel(reqName))
+            return false;
+
+        // Bidirectional exact AutomationId match rejects same-name replacements whose AutomationId changed or appeared/disappeared
+        string expAid = TargetResolutionEngine.NormalizeSemanticLabel(expected.AutomationId);
+        string candAid = TargetResolutionEngine.NormalizeSemanticLabel(candidate.AutomationId);
+        if (candAid != expAid)
+            return false;
+        if (!string.IsNullOrWhiteSpace(reqAid) && candAid != TargetResolutionEngine.NormalizeSemanticLabel(reqAid))
+            return false;
+
+        // Bidirectional exact RuntimeId match rejects same-name replacements at identical coordinates
+        if (!string.IsNullOrWhiteSpace(expected.RuntimeId) || !string.IsNullOrWhiteSpace(candidate.RuntimeId))
+        {
+            if (!string.Equals(expected.RuntimeId, candidate.RuntimeId, StringComparison.Ordinal))
+                return false;
+        }
+
+        return true;
+    }
+
+    private async Task<(TargetRelocationStatus Status, UiElementInfo? Element, ScreenCaptureResult Ui, string Reason)> RelocateTargetInLiveSnapshotAsync(
         MonitorInfoDto mon,
-        JsonElement step,
-        UiElementInfo original,
-        out List<UiElementInfo> liveElements)
+        ResolvedTargetIdentity target,
+        bool allowOcrForAnchor,
+        bool requireForegroundMatch,
+        CancellationToken ct,
+        bool requireCorroborationWhenNoIds = false)
     {
         var ui = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-        liveElements = ui.Elements;
 
-        var byIdentity = FindMatchingIdentityInLiveSnapshot(original, ui.Elements);
-        if (byIdentity != null)
-            return byIdentity;
+        IReadOnlyList<OcrLineInfo> ocr = Array.Empty<OcrLineInfo>();
+        if (!string.IsNullOrWhiteSpace(target.RequestedNearText))
+        {
+            var winRect = ResolveWindowRect(ui, target.OwningWindowHandle);
+            long? reqHandle = target.OwningWindowHandle != 0 ? target.OwningWindowHandle : null;
+            var uiaAnchors = CollectScopedAnchors(ui.Elements, Array.Empty<OcrLineInfo>(), target.RequestedNearText!, reqHandle, winRect);
+            if (uiaAnchors.Count == 0 && allowOcrForAnchor && EnableNativeOcr && _inspection.NativeOcrAvailable)
+            {
+                var (lines, _, backend, completeness) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+                if (completeness == OcrCompleteness.Complete &&
+                    !string.Equals(backend, "OCR-Failed", StringComparison.OrdinalIgnoreCase))
+                {
+                    ocr = lines;
+                    _lastOcrLines = lines;
+                    _lastOcrMonitorIndex = mon.Index;
+                    _lastOcrCaptureMs = _clock.ElapsedMs;
+                }
+            }
+        }
 
-        string? elName = GetString(step, "element_name") ?? original.Name;
-        string? autoId = GetString(step, "automation_id") ?? original.AutomationId;
-        string? controlType = GetString(step, "control_type") ?? original.ControlType;
-        var matches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, elName, autoId, controlType, original.WindowHandle != 0 ? original.WindowHandle : null);
-        if (matches.Count == 1)
-            return matches[0];
+        var (status, matched, reason) = RelocateIdentityInSnapshot(
+            mon, ui, ocr, target, requireForegroundMatch, requireCorroborationWhenNoIds);
+        return (status, matched, ui, reason);
+    }
 
-        return matches
-            .OrderBy(m => double.Hypot(m.CenterScreenX - original.CenterScreenX, m.CenterScreenY - original.CenterScreenY))
-            .FirstOrDefault(m => double.Hypot(m.CenterScreenX - original.CenterScreenX, m.CenterScreenY - original.CenterScreenY) <= 64.0);
+    private (TargetRelocationStatus Status, UiElementInfo? Element, string Reason) RelocateIdentityInSnapshot(
+        MonitorInfoDto mon,
+        ScreenCaptureResult ui,
+        IReadOnlyList<OcrLineInfo> ocr,
+        ResolvedTargetIdentity target,
+        bool requireForegroundMatch,
+        bool requireCorroborationWhenNoIds = false)
+    {
+        if (target.SessionId != _currentSessionId || target.MonitorIndex != mon.Index)
+            return (TargetRelocationStatus.ScopeChanged, null, "session or monitor changed");
+
+        Win32.RECT? ownerRect = null;
+        if (target.OwningWindowHandle != 0)
+        {
+            var ownerWin = ui.Windows.FirstOrDefault(w => w.Handle == target.OwningWindowHandle && !w.IsMinimized);
+            if (ownerWin == null)
+                return (TargetRelocationStatus.ScopeChanged, null, $"owning window handle={target.OwningWindowHandle} is no longer visible on Monitor {mon.Index}");
+
+            if (requireForegroundMatch)
+            {
+                long fgNow = ui.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle();
+                if (fgNow != 0 && fgNow != target.OwningWindowHandle)
+                    return (TargetRelocationStatus.ScopeChanged, null, $"foreground window changed from handle={target.OwningWindowHandle} to handle={fgNow}");
+            }
+
+            ownerRect = ToWindowRect(ownerWin);
+        }
+
+        bool originalWasInsideOwnerBounds = target.OwningWindowBounds.HasValue &&
+            IsInsideRect(target.Element.CenterScreenX, target.Element.CenterScreenY, target.OwningWindowBounds);
+
+        // Strict identity filtering inside the original owning window
+        var matches = ui.Elements
+            .Where(e => ElementsHaveCompatibleIdentity(
+                target.Element, e, target.RequestedName, target.RequestedAutomationId, target.RequestedControlType))
+            .Where(e => target.OwningWindowHandle == 0 ||
+                        e.WindowHandle == target.OwningWindowHandle ||
+                        (target.Element.WindowHandle == 0 && e.WindowHandle == 0 &&
+                         (!originalWasInsideOwnerBounds || !ownerRect.HasValue || IsInsideRect(e.CenterScreenX, e.CenterScreenY, ownerRect))))
+            .ToList();
+
+        // Preserve requested row anchor through lookup, pre-input check, and postcondition verification!
+        if (!string.IsNullOrWhiteSpace(target.RequestedNearText))
+        {
+            long? reqWin = target.OwningWindowHandle != 0 ? target.OwningWindowHandle : null;
+            var anchors = CollectScopedAnchorEvidence(ui.Elements, ocr, target.RequestedNearText!, reqWin, ownerRect, excludeTarget: target.Element);
+            if (anchors.Count == 0)
+                return (TargetRelocationStatus.Stale, null, $"independent row anchor near_text=\"{target.RequestedNearText}\" vanished or only matched target control itself");
+            if (anchors.Count > 1)
+                return (TargetRelocationStatus.Ambiguous, null, $"requested row anchor near_text=\"{target.RequestedNearText}\" became ambiguous ({anchors.Count} matches)");
+
+            var liveAnchor = anchors[0];
+            if (requireCorroborationWhenNoIds && string.IsNullOrWhiteSpace(target.Element.RuntimeId))
+            {
+                if (target.PreDispatchAnchor == null)
+                {
+                    return (TargetRelocationStatus.Ambiguous, null,
+                        $"row anchor near_text=\"{target.RequestedNearText}\" was not independently established before dispatch; a self-label or post-click label cannot prove pre-click control identity without RuntimeId");
+                }
+
+                if (!AnchorMatchesPreDispatch(target.PreDispatchAnchor, liveAnchor))
+                {
+                    return (TargetRelocationStatus.Stale, null,
+                        $"row anchor near_text=\"{target.RequestedNearText}\" changed source, identity, or row position across mutation");
+                }
+            }
+
+            matches = TargetResolutionEngine.FilterByAnchorRowOrContainer(
+                matches, liveAnchor.Rect, e => (e.CenterScreenX, e.CenterScreenY, e.ScreenH));
+
+            if (matches.Count == 0)
+                return (TargetRelocationStatus.Stale, null, $"control \"{target.Element.Name}\" disappeared from row \"{target.RequestedNearText}\"");
+            if (matches.Count > 1)
+                return (TargetRelocationStatus.Ambiguous, null, $"multiple controls matched \"{target.Element.Name}\" in row \"{target.RequestedNearText}\"");
+
+            var anchoredMatch = matches[0];
+            if (requireCorroborationWhenNoIds && string.IsNullOrWhiteSpace(target.Element.RuntimeId))
+            {
+                bool boundsContinuous = Math.Abs(anchoredMatch.ScreenX - target.Element.ScreenX) <= 12 &&
+                                        Math.Abs(anchoredMatch.ScreenY - target.Element.ScreenY) <= 12 &&
+                                        Math.Abs(anchoredMatch.ScreenW - target.Element.ScreenW) <= 8 &&
+                                        Math.Abs(anchoredMatch.ScreenH - target.Element.ScreenH) <= 8;
+                if (!boundsContinuous)
+                    return (TargetRelocationStatus.Ambiguous, null, $"control \"{target.Element.Name}\" lacks RuntimeId and shifted unexpectedly inside row \"{target.RequestedNearText}\"");
+            }
+
+            return (TargetRelocationStatus.Matched, anchoredMatch, "verified by control identity and independent pre-dispatch row anchor");
+        }
+
+        if (matches.Count == 0)
+            return (TargetRelocationStatus.Missing, null, $"control {target.Element.ControlType} \"{target.Element.Name}\" no longer exists with matching identity in owning window");
+
+        if (matches.Count > 1)
+            return (TargetRelocationStatus.Ambiguous, null, $"matched {matches.Count} controls with identical signature for \"{target.Element.Name}\" without unique row anchor");
+
+        // Single surviving match: if siblings originally shared this label and control lacks strong unique identity (AutomationId/RuntimeId),
+        // a single surviving sibling or nearby coordinate CANNOT prove identity by itself!
+        if (target.SiblingsSharedLabel && !target.HasStrongUniqueIdentity)
+            return (TargetRelocationStatus.Stale, null, $"siblings shared label \"{target.Element.Name}\" without strong unique identity; single surviving match cannot establish identity");
+
+        var matchedEl = matches[0];
+        if (requireCorroborationWhenNoIds && string.IsNullOrWhiteSpace(target.Element.RuntimeId))
+        {
+            // Without UIA RuntimeId AND without an independent row/container anchor (near_text),
+            // a reused AutomationId, label, and rectangle cannot distinguish the original control from a replacement!
+            return (TargetRelocationStatus.Ambiguous, null,
+                $"control {target.Element.ControlType} \"{target.Element.Name}\" has no UIA RuntimeId and no independent row/container anchor (near_text); AutomationId and bounds alone cannot confirm post-mutation identity");
+        }
+
+        return (TargetRelocationStatus.Matched, matchedEl, "verified uniquely by control identity in owning window");
     }
 
     private static UiElementInfo? FindClosestElementAtPoint(IReadOnlyList<UiElementInfo> elements, int sx, int sy)
@@ -3766,29 +5107,58 @@ public sealed class SessionController : IDisposable
         MonitorInfoDto mon,
         ScreenCaptureResult preUi,
         UiElementInfo? preTargetEl,
+        ResolvedTargetIdentity? targetIdentity,
+        long expectedWindowHandle,
         int sx,
         int sy,
         string dispatchSummary,
-        CancellationToken ct)
+        CancellationToken ct,
+        CoalescedChangeSubscription? preSubscribedDisp = null,
+        CoalescedChangeSubscription? preSubscribedUia = null)
     {
         UpdateBatchVerificationHudIfActive();
         if (TryGetExpectObject(args, out var expectObj))
         {
-            var (ok, detail) = await WaitForExpectPostconditionAsync(expectObj, mon, sx, sy, preTargetEl, ct);
+            var (ok, detail) = await WaitForExpectPostconditionAsync(
+                expectObj, mon, sx, sy, preTargetEl, targetIdentity, expectedWindowHandle, ct,
+                existingDispScope: preSubscribedDisp, existingUiaSub: preSubscribedUia);
             if (!ok)
                 return ErrorResponse($"POSTCONDITION_FAILED: {dispatchSummary} {detail}");
             return OkResponse($"[verified] {dispatchSummary} ({detail})");
         }
 
-        // Natural UIA state transition check (toggle, selection, expand/collapse, or dialog open/close)
+        // Natural UIA state transition check (toggle, selection, expand/collapse, or intentional dialog transition)
+        // Uses the EXACT same post-mutation identity rule as ensure_checked and explicit expect!
         var postUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-        bool windowChanged = (preUi.ForegroundWindow?.Handle ?? 0) != (postUi.ForegroundWindow?.Handle ?? 0) ||
-                             preUi.Windows.Count != postUi.Windows.Count;
+        _lastBatchVerifiedUiSnapshot = postUi;
 
+        bool isStateControlTarget = IsToggleOrSelectionControl(targetIdentity?.Element ?? preTargetEl);
         bool controlStateChanged = false;
-        if (preTargetEl != null)
+        if (targetIdentity != null)
         {
-            var postEl = FindMatchingIdentityInLiveSnapshot(preTargetEl, postUi.Elements) ?? FindClosestElementAtPoint(postUi.Elements, sx, sy);
+            IReadOnlyList<OcrLineInfo> postOcr = Array.Empty<OcrLineInfo>();
+            if (!string.IsNullOrWhiteSpace(targetIdentity.RequestedNearText) &&
+                string.Equals(targetIdentity.PreDispatchAnchor?.Source, "OCR", StringComparison.Ordinal) &&
+                IsOcrPermitted(GetBool(args, "ocr")))
+            {
+                var ocrRes = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+                if (ocrRes.Completeness == OcrCompleteness.Complete)
+                    postOcr = ocrRes.Lines;
+            }
+
+            var (status, postEl, _) = RelocateIdentityInSnapshot(
+                mon, postUi, postOcr, targetIdentity, requireForegroundMatch: false, requireCorroborationWhenNoIds: true);
+            if (status == TargetRelocationStatus.Matched && postEl != null)
+            {
+                controlStateChanged =
+                    !string.Equals(targetIdentity.Element.ToggleState, postEl.ToggleState, StringComparison.OrdinalIgnoreCase) ||
+                    targetIdentity.Element.IsSelected != postEl.IsSelected ||
+                    !string.Equals(targetIdentity.Element.ExpandState, postEl.ExpandState, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        else if (preTargetEl != null && !string.IsNullOrWhiteSpace(preTargetEl.RuntimeId))
+        {
+            var postEl = FindMatchingIdentityInLiveSnapshot(preTargetEl, postUi.Elements);
             if (postEl != null)
             {
                 controlStateChanged =
@@ -3798,7 +5168,11 @@ public sealed class SessionController : IDisposable
             }
         }
 
-        if (controlStateChanged || windowChanged)
+        // Never turn an unrelated window change into proof of a checkbox/toggle/selection transition!
+        bool foregroundWindowChanged = (preUi.ForegroundWindow?.Handle ?? 0) != (postUi.ForegroundWindow?.Handle ?? 0);
+        bool windowTransitionProvesClick = !isStateControlTarget && foregroundWindowChanged;
+
+        if (controlStateChanged || windowTransitionProvesClick)
             return OkResponse($"[verified] {dispatchSummary}");
 
         return OkResponse($"[executed_unverified] {dispatchSummary}");
@@ -3813,20 +5187,48 @@ public sealed class SessionController : IDisposable
         bool pressEnter = GetBool(step, "press_enter") ?? false;
 
         UiElementInfo? preEl = null;
+        ResolvedTargetIdentity? preIdentity = null;
+        long expectedWinHandle = _inspection.GetForegroundWindowHandle();
         if (HasTypeTargetPoint(step))
         {
             try
             {
+                _lastResolvedTargetIdentity = null;
                 var (sx, sy, desc, rect) = await ResolveTargetPointAsync(
                     step, ct, "element_id", "x", "y", "element_name", "automation_id", "target_text");
                 if (rect.HasValue) _lastFocalTargetRect = rect.Value;
+                preIdentity = _lastResolvedTargetIdentity;
                 var preUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-                preEl = FindClosestElementAtPoint(preUi.Elements, sx, sy);
+                preEl = preIdentity?.Element ?? FindClosestElementAtPoint(preUi.Elements, sx, sy);
+                expectedWinHandle = preIdentity?.OwningWindowHandle is > 0
+                    ? preIdentity.OwningWindowHandle
+                    : (preEl?.WindowHandle is > 0 ? preEl.WindowHandle : expectedWinHandle);
+
+                if (preIdentity != null &&
+                    preIdentity.PreDispatchAnchor == null &&
+                    TryGetExpectObject(step, out var typeExpForAnchor) &&
+                    HasControlStateExpectation(typeExpForAnchor))
+                {
+                    string? expNearPre = GetString(typeExpForAnchor, "near_text");
+                    if (!string.IsNullOrWhiteSpace(expNearPre))
+                    {
+                        var capturedPreAnchor = await CapturePreDispatchAnchorFromSnapshotAsync(
+                            mon, preUi, preIdentity, expNearPre!, GetBool(step, "ocr"), ct);
+                        if (capturedPreAnchor != null)
+                        {
+                            preIdentity = preIdentity with
+                            {
+                                PreDispatchAnchor = capturedPreAnchor,
+                                OriginalAnchorRect = preIdentity.OriginalAnchorRect ?? capturedPreAnchor.Rect
+                            };
+                        }
+                    }
+                }
 
                 if (!pressEnter && (clearFirst || directUia) && preEl?.Value != null &&
                     !string.Equals(preEl.Value, "[password]", StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(preEl.Value, desiredText, StringComparison.Ordinal) &&
-                    (!TryGetExpectObject(step, out var preExp) || (IsControlStateOnlyExpectation(preExp) && MatchesControlStateExpectation(preEl, preExp))))
+                    (!TryGetExpectObject(step, out var preExp) || (IsControlStateOnlyExpectation(preExp) && (string.IsNullOrWhiteSpace(GetString(preExp, "near_text")) || preIdentity?.PreDispatchAnchor != null) && MatchesControlStateExpectation(preEl, preExp))))
                 {
                     return OkResponse($"[skipped_already_satisfied] {desc} already has expected value.");
                 }
@@ -3837,15 +5239,21 @@ public sealed class SessionController : IDisposable
             }
         }
 
-        var res = await HandleTypeAsync(step, ct);
+        bool hasExpect = TryGetExpectObject(step, out var typeExpectObj);
+        using var dispScope = hasExpect ? _inspection.ObservationBroker.SubscribeScoped(mon.Index) : null;
+        using var uiaSub = hasExpect ? _inspection.SubscribeUiaChanges(mon, expectedWinHandle != 0 ? expectedWinHandle : null) : null;
+
+        var res = await HandleTypeAsync(step, ct, evaluateExpect: false);
         if (!res.Ok) return res;
         UpdateBatchVerificationHudIfActive();
 
-        if (TryGetExpectObject(step, out var expectObj))
+        if (hasExpect)
         {
             int cx = _lastFocalTargetRect.HasValue ? _lastFocalTargetRect.Value.X + _lastFocalTargetRect.Value.W / 2 : mon.X + mon.Width / 2;
             int cy = _lastFocalTargetRect.HasValue ? _lastFocalTargetRect.Value.Y + _lastFocalTargetRect.Value.H / 2 : mon.Y + mon.Height / 2;
-            var (ok, detail) = await WaitForExpectPostconditionAsync(expectObj, mon, cx, cy, preEl, ct);
+            var (ok, detail) = await WaitForExpectPostconditionAsync(
+                typeExpectObj, mon, cx, cy, preEl, preIdentity, expectedWinHandle, ct,
+                existingDispScope: dispScope, existingUiaSub: uiaSub);
             if (!ok)
                 return ErrorResponse($"POSTCONDITION_FAILED: {res.Text} {detail}");
             return OkResponse($"[verified] {res.Text} ({detail})");
@@ -3854,8 +5262,10 @@ public sealed class SessionController : IDisposable
         if (!pressEnter && preEl != null)
         {
             var postUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-            var postEl = FindMatchingIdentityInLiveSnapshot(preEl, postUi.Elements) ??
-                         FindClosestElementAtPoint(postUi.Elements, preEl.CenterScreenX, preEl.CenterScreenY);
+            _lastBatchVerifiedUiSnapshot = postUi;
+            UiElementInfo? postEl = preIdentity != null
+                ? (RelocateIdentityInSnapshot(mon, postUi, Array.Empty<OcrLineInfo>(), preIdentity, requireForegroundMatch: false, requireCorroborationWhenNoIds: true) is { Status: TargetRelocationStatus.Matched, Element: var matched } ? matched : null)
+                : (!string.IsNullOrWhiteSpace(preEl.RuntimeId) ? FindMatchingIdentityInLiveSnapshot(preEl, postUi.Elements) : null);
             if (postEl?.Value != null &&
                 !string.Equals(postEl.Value, "[password]", StringComparison.OrdinalIgnoreCase) &&
                 ((clearFirst || directUia)
@@ -3898,7 +5308,8 @@ public sealed class SessionController : IDisposable
         if (TryGetExpectObject(step, out var expectObj))
         {
             var mon = GetCurrentMonitor();
-            var (ok, detail) = await WaitForExpectPostconditionAsync(expectObj, mon, mon.X + mon.Width / 2, mon.Y + mon.Height / 2, null, ct);
+            long fg = _inspection.GetForegroundWindowHandle();
+            var (ok, detail) = await WaitForExpectPostconditionAsync(expectObj, mon, mon.X + mon.Width / 2, mon.Y + mon.Height / 2, null, null, fg, ct);
             if (!ok)
                 return ErrorResponse($"POSTCONDITION_FAILED: {res.Text} {detail}");
             return OkResponse($"[verified] {res.Text} ({detail})");
@@ -3913,16 +5324,26 @@ public sealed class SessionController : IDisposable
         string defaultTag,
         CancellationToken ct)
     {
+        bool hasExpect = TryGetExpectObject(step, out var expectObj);
+        var preMon = GetCurrentMonitor();
+        long preFg = _inspection.GetForegroundWindowHandle();
+        using var dispScope = hasExpect ? _inspection.ObservationBroker.SubscribeScoped(preMon.Index) : null;
+        using var uiaSub = hasExpect ? _inspection.SubscribeUiaChanges(preMon, preFg != 0 ? preFg : null) : null;
+
         var res = await runner();
         if (!res.Ok) return res;
         UpdateBatchVerificationHudIfActive();
 
-        if (TryGetExpectObject(step, out var expectObj))
+        if (hasExpect)
         {
             var mon = GetCurrentMonitor();
             int cx = _lastFocalTargetRect.HasValue ? _lastFocalTargetRect.Value.X + _lastFocalTargetRect.Value.W / 2 : mon.X + mon.Width / 2;
             int cy = _lastFocalTargetRect.HasValue ? _lastFocalTargetRect.Value.Y + _lastFocalTargetRect.Value.H / 2 : mon.Y + mon.Height / 2;
-            var (ok, detail) = await WaitForExpectPostconditionAsync(expectObj, mon, cx, cy, null, ct);
+            long fg = _inspection.GetForegroundWindowHandle();
+            var (ok, detail) = await WaitForExpectPostconditionAsync(
+                expectObj, mon, cx, cy, null, null, fg, ct,
+                existingDispScope: mon.Index == preMon.Index ? dispScope : null,
+                existingUiaSub: mon.Index == preMon.Index ? uiaSub : null);
             if (!ok)
                 return ErrorResponse($"POSTCONDITION_FAILED: {res.Text} {detail}");
             return OkResponse($"[verified] {res.Text} ({detail})");
@@ -3941,7 +5362,12 @@ public sealed class SessionController : IDisposable
         int targetSx,
         int targetSy,
         UiElementInfo? referenceElement,
-        CancellationToken ct)
+        ResolvedTargetIdentity? targetIdentity,
+        long expectedWindowHandle,
+        CancellationToken ct,
+        bool? allowOcrOverride = null,
+        CoalescedChangeSubscription? existingDispScope = null,
+        CoalescedChangeSubscription? existingUiaSub = null)
     {
         int timeoutMs = Math.Clamp(GetInt(exp, "timeout_ms") ?? 1500, 100, 20000);
         long startMs = _clock.ElapsedMs;
@@ -3956,7 +5382,7 @@ public sealed class SessionController : IDisposable
         string? expAutoId = GetString(exp, "automation_id");
         string? expText = GetString(exp, "text");
         string? expTextAbsent = GetString(exp, "text_absent");
-        string? expNearText = GetString(exp, "near_text");
+        string? expNearText = GetString(exp, "near_text") ?? targetIdentity?.RequestedNearText;
 
         bool needsControlCheck =
             GetBool(exp, "checked").HasValue ||
@@ -3967,38 +5393,172 @@ public sealed class SessionController : IDisposable
             HasExplicitProperty(exp, "value") ||
             !string.IsNullOrWhiteSpace(GetString(exp, "value_contains"));
 
-        bool needsOcr = (!string.IsNullOrWhiteSpace(expText) || !string.IsNullOrWhiteSpace(expTextAbsent) || !string.IsNullOrWhiteSpace(expNearText)) &&
-                        EnableNativeOcr && _inspection.NativeOcrAvailable;
+        bool ocrAllowed = IsOcrPermitted(allowOcrOverride);
+        bool requiresOcrText = !string.IsNullOrWhiteSpace(expText) || !string.IsNullOrWhiteSpace(expTextAbsent);
+
+        // Missing, disabled, partial, or failed OCR cannot prove text presence or text_absent!
+        if (!string.IsNullOrWhiteSpace(expTextAbsent) && !ocrAllowed)
+            return (false, "OCR_UNAVAILABLE: Missing or disabled OCR cannot prove text_absent.");
+
+        using var ownedDispScope = existingDispScope == null ? _inspection.ObservationBroker.SubscribeScoped(mon.Index) : null;
+        using var ownedUiaSub = existingUiaSub == null ? _inspection.SubscribeUiaChanges(mon, expectedWindowHandle != 0 ? expectedWindowHandle : null) : null;
+        var dispScope = existingDispScope ?? ownedDispScope;
+        var uiaSub = existingUiaSub ?? ownedUiaSub;
 
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            EnsureSideEffectAuthorized(requireWrite: false);
+
             bool ok = true;
-            var details = new List<string>(3);
+            var details = new List<string>(4);
 
             var ui = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-            List<OcrLineInfo> ocr = needsOcr
-                ? (await _inspection.CaptureOcrOnlyAsync(mon, ct)).Lines
-                : new List<OcrLineInfo>();
 
+            // 1. Resolve target window scope so unrelated background windows cannot satisfy window/row/control/text expectations!
+            long? scopedWinHandle = null;
+            Win32.RECT? scopedWinBounds = null;
             if (!string.IsNullOrWhiteSpace(expWindowTitle))
             {
                 var win = ui.Windows.FirstOrDefault(w => !w.IsMinimized && TargetResolutionEngine.WindowTitleMatchesExpected(w.Title, expWindowTitle));
-                if (win == null) { ok = false; lastReason = $"expected window \"{expWindowTitle}\" not visible"; }
-                else details.Add($"window=\"{win.Title}\"");
+                if (win == null)
+                {
+                    ok = false;
+                    lastReason = $"expected window \"{expWindowTitle}\" not visible";
+                }
+                else
+                {
+                    scopedWinHandle = win.Handle;
+                    scopedWinBounds = ToWindowRect(win);
+                    details.Add($"window=\"{win.Title}\"");
+                }
+            }
+            else
+            {
+                long preferHandle = targetIdentity?.OwningWindowHandle is > 0
+                    ? targetIdentity.OwningWindowHandle
+                    : (expectedWindowHandle != 0 ? expectedWindowHandle : (ui.ForegroundWindow?.Handle ?? 0));
+                if (preferHandle != 0)
+                {
+                    var win = ui.Windows.FirstOrDefault(w => w.Handle == preferHandle && !w.IsMinimized) ?? ui.ForegroundWindow;
+                    if (win != null && !win.IsMinimized)
+                    {
+                        scopedWinHandle = win.Handle;
+                        scopedWinBounds = ToWindowRect(win);
+                    }
+                }
             }
 
+            // 2. Gather OCR ONLY when required and permitted (checking for OCR failure before trusting absence)
+            List<OcrLineInfo> ocr = new();
+            bool ocrCompleteAndValid = false;
+            UiElementInfo? anchorExcludeTarget = needsControlCheck ? (targetIdentity?.Element ?? referenceElement) : null;
+            bool needOcrForAnchor = ok && !string.IsNullOrWhiteSpace(expNearText) &&
+                                    CollectScopedAnchors(ui.Elements, Array.Empty<OcrLineInfo>(), expNearText!, scopedWinHandle, scopedWinBounds, excludeTarget: anchorExcludeTarget).Count == 0;
+
+            if (ok && (requiresOcrText || needOcrForAnchor))
+            {
+                if (!ocrAllowed)
+                {
+                    if (!string.IsNullOrWhiteSpace(expTextAbsent))
+                    {
+                        ok = false;
+                        lastReason = "OCR_UNAVAILABLE: Disabled or unavailable OCR cannot prove text_absent";
+                    }
+                    else if (!string.IsNullOrWhiteSpace(expText))
+                    {
+                        ok = false;
+                        lastReason = $"OCR_UNAVAILABLE: Cannot verify expected OCR text \"{expText}\" while OCR is disabled";
+                    }
+                }
+                else
+                {
+                    var (lines, _, backend, ocrCompleteness) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+                    if (ocrCompleteness != OcrCompleteness.Complete ||
+                        string.Equals(backend, "OCR-Failed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ocrCompleteAndValid = false;
+                        string failPrefix = ocrCompleteness switch
+                        {
+                            OcrCompleteness.Partial => "OCR_PARTIAL: Partial OCR cannot prove",
+                            OcrCompleteness.Unavailable => "OCR_UNAVAILABLE: Unavailable OCR cannot prove",
+                            _ => "OCR_FAILED: Failed OCR cannot prove"
+                        };
+                        if (!string.IsNullOrWhiteSpace(expTextAbsent))
+                        {
+                            ok = false;
+                            lastReason = $"{failPrefix} text_absent (backend={backend}, completeness={ocrCompleteness})";
+                        }
+                        else if (!string.IsNullOrWhiteSpace(expText))
+                        {
+                            ok = false;
+                            lastReason = $"{failPrefix} text \"{expText}\" (backend={backend}, completeness={ocrCompleteness})";
+                        }
+                    }
+                    else
+                    {
+                        ocr = lines;
+                        ocrCompleteAndValid = true;
+                        _lastOcrLines = lines;
+                        _lastOcrMonitorIndex = mon.Index;
+                        _lastOcrCaptureMs = _clock.ElapsedMs;
+                    }
+                }
+            }
+
+            // 3. Resolve row anchor inside scoped window if near_text is active
+            (int ScreenX, int ScreenY, int ScreenW, int ScreenH)? liveAnchor = null;
+            if (ok && !string.IsNullOrWhiteSpace(expNearText))
+            {
+                var anchors = CollectScopedAnchors(ui.Elements, ocr, expNearText!, scopedWinHandle, scopedWinBounds, excludeTarget: anchorExcludeTarget);
+                if (anchors.Count == 0)
+                {
+                    ok = false;
+                    lastReason = $"expected independent row anchor \"{expNearText}\" not visible in target window";
+                }
+                else if (anchors.Count > 1)
+                {
+                    ok = false;
+                    lastReason = $"row anchor \"{expNearText}\" is ambiguous ({anchors.Count} matches) in target window";
+                }
+                else
+                {
+                    liveAnchor = anchors[0];
+                }
+            }
+
+            // 4. Verify target control state strictly by preserved identity (never falling back to an unrelated control at coordinates!)
             if (ok && needsControlCheck)
             {
-                UiElementInfo? liveCtrl = referenceElement != null
-                    ? (FindMatchingIdentityInLiveSnapshot(referenceElement, ui.Elements) ?? FindClosestElementAtPoint(ui.Elements, targetSx, targetSy))
-                    : FindClosestElementAtPoint(ui.Elements, targetSx, targetSy);
+                UiElementInfo? liveCtrl = null;
+                string relocFail = "target control no longer present with matching identity";
+                if (targetIdentity != null)
+                {
+                    var effectiveTargetIdentity = (!string.IsNullOrWhiteSpace(expNearText) && string.IsNullOrWhiteSpace(targetIdentity.RequestedNearText))
+                        ? targetIdentity with { RequestedNearText = expNearText }
+                        : targetIdentity;
+                    var (rStatus, rEl, rReason) = RelocateIdentityInSnapshot(
+                        mon, ui, ocr, effectiveTargetIdentity, requireForegroundMatch: false, requireCorroborationWhenNoIds: true);
+                    if (rStatus == TargetRelocationStatus.Matched) liveCtrl = rEl;
+                    else relocFail = rReason;
+                }
+                else if (referenceElement != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(referenceElement.RuntimeId))
+                        liveCtrl = FindMatchingIdentityInLiveSnapshot(referenceElement, ui.Elements);
+                    else
+                        relocFail = $"control {referenceElement.ControlType} \"{referenceElement.Name}\" has no UIA RuntimeId or pre-dispatch anchor";
+                }
+                else
+                {
+                    relocFail = "target control identity was not established before dispatch";
+                }
 
                 if (liveCtrl == null || !MatchesControlStateExpectation(liveCtrl, exp))
                 {
                     ok = false;
                     lastReason = liveCtrl == null
-                        ? "target control no longer present"
+                        ? relocFail
                         : $"control \"{liveCtrl.Name}\" state (toggle={liveCtrl.ToggleState ?? "n/a"}, selected={liveCtrl.IsSelected?.ToString() ?? "n/a"}, valueLen={liveCtrl.Value?.Length ?? 0}) did not match expect";
                 }
                 else
@@ -4007,40 +5567,64 @@ public sealed class SessionController : IDisposable
                 }
             }
 
+            // 5. Evaluate element_name, element_absent, text, text_absent jointly within the SAME window + row scope!
             if (ok && !string.IsNullOrWhiteSpace(expElementName))
             {
-                var matches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, expElementName, expAutoId, expControlType, matchElementValue: true);
-                if (matches.Count == 0) { ok = false; lastReason = $"expected element \"{expElementName}\" not found"; }
+                var matches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, expElementName, expAutoId, expControlType, scopedWinHandle, scopedWinBounds, matchElementValue: true);
+                if (liveAnchor.HasValue)
+                    matches = TargetResolutionEngine.FilterByAnchorRowOrContainer(matches, liveAnchor.Value, e => (e.CenterScreenX, e.CenterScreenY, e.ScreenH));
+                if (matches.Count == 0) { ok = false; lastReason = $"expected element \"{expElementName}\" not found in target scope"; }
                 else details.Add($"element \"{expElementName}\" present");
             }
 
             if (ok && !string.IsNullOrWhiteSpace(expElementAbsent))
             {
-                var matches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, expElementAbsent, null, null, matchElementValue: true);
-                if (matches.Count > 0) { ok = false; lastReason = $"element \"{expElementAbsent}\" is still present"; }
+                var matches = TargetResolutionEngine.FindStrictUiaMatches(ui.Elements, expElementAbsent, null, null, scopedWinHandle, scopedWinBounds, matchElementValue: true);
+                if (liveAnchor.HasValue)
+                    matches = TargetResolutionEngine.FilterByAnchorRowOrContainer(matches, liveAnchor.Value, e => (e.CenterScreenX, e.CenterScreenY, e.ScreenH));
+                if (matches.Count > 0) { ok = false; lastReason = $"element \"{expElementAbsent}\" is still present in target scope"; }
                 else details.Add($"element \"{expElementAbsent}\" absent");
             }
 
             if (ok && !string.IsNullOrWhiteSpace(expText))
             {
-                var txtMatches = TargetResolutionEngine.FindStrictOcrMatches(ocr, expText);
-                if (txtMatches.Count == 0) { ok = false; lastReason = $"expected OCR text \"{expText}\" not visible"; }
+                var txtMatches = TargetResolutionEngine.FindStrictOcrMatches(ocr, expText, scopedWinBounds);
+                if (liveAnchor.HasValue)
+                    txtMatches = TargetResolutionEngine.FilterByAnchorRowOrContainer(txtMatches, liveAnchor.Value, m => (m.CenterScreenX, m.CenterScreenY, m.ScreenH));
+                if (txtMatches.Count == 0) { ok = false; lastReason = $"expected OCR text \"{expText}\" not visible in target window"; }
                 else details.Add($"text \"{expText}\" visible");
             }
 
             if (ok && !string.IsNullOrWhiteSpace(expTextAbsent))
             {
-                var txtMatches = TargetResolutionEngine.FindStrictOcrMatches(ocr, expTextAbsent);
-                if (txtMatches.Count > 0) { ok = false; lastReason = $"OCR text \"{expTextAbsent}\" is still visible"; }
-                else details.Add($"text \"{expTextAbsent}\" absent");
+                if (!ocrCompleteAndValid)
+                {
+                    ok = false;
+                    lastReason = "OCR_UNAVAILABLE: Missing, disabled, partial, or failed OCR cannot prove text_absent";
+                }
+                else
+                {
+                    var txtMatches = TargetResolutionEngine.FindStrictOcrMatches(ocr, expTextAbsent, scopedWinBounds);
+                    if (liveAnchor.HasValue)
+                        txtMatches = TargetResolutionEngine.FilterByAnchorRowOrContainer(txtMatches, liveAnchor.Value, m => (m.CenterScreenX, m.CenterScreenY, m.ScreenH));
+                    if (txtMatches.Count > 0) { ok = false; lastReason = $"OCR text \"{expTextAbsent}\" is still visible in target window"; }
+                    else details.Add($"text \"{expTextAbsent}\" absent");
+                }
             }
 
-            if (ok)
+            if (ok && _clock.ElapsedMs <= deadlineMs)
+            {
+                ct.ThrowIfCancellationRequested();
+                EnsureSideEffectAuthorized(requireWrite: false);
+                _lastBatchVerifiedUiSnapshot = ui;
                 return (true, string.Join(", ", details));
+            }
 
+            // Recheck deadline immediately after every observation
             long rem = deadlineMs - _clock.ElapsedMs;
             if (rem <= 0) break;
-            await _clock.DelayAsync((int)Math.Min(pollMs, rem), ct);
+            await CoalescedChangeSubscription.WaitForAnySignalOrPollSliceAsync(
+                _clock, uiaSub, dispScope, (int)Math.Min(pollMs, rem), ct);
         }
 
         return (false, $"Unmet expect after {timeoutMs}ms: {lastReason}.");
@@ -4058,13 +5642,16 @@ public sealed class SessionController : IDisposable
         string action,
         JsonElement step,
         long workingWindowHandle,
-        bool baselineHadPassword)
+        bool baselineHadPassword,
+        ScreenCaptureResult? prefetchedUi = null)
     {
         if (action is "wait" or "highlight")
             return null;
 
         var mon = GetCurrentMonitor();
-        var ui = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+        var ui = (prefetchedUi != null && prefetchedUi.Monitor.Index == mon.Index)
+            ? prefetchedUi
+            : _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
         var fg = ui.ForegroundWindow;
 
         // 1. Elevated / UIPI window check
@@ -4175,7 +5762,14 @@ public sealed class SessionController : IDisposable
         sb.AppendLine($"Observed state: {observedState}");
         sb.AppendLine($"Safe next action: {safeNextAction}");
 
-        bool canAttachImage = screenshotAfter && includeImage && IsSessionAuthorizedForRecoveryCapture();
+        bool hasSensitiveScreen =
+            liveUi.Elements.Any(e => string.Equals(e.Value, "[password]", StringComparison.OrdinalIgnoreCase)) ||
+            (liveUi.ForegroundWindow != null &&
+             CredentialOrApprovalTitleCues.Any(cue => liveUi.ForegroundWindow.Title.Contains(cue, StringComparison.OrdinalIgnoreCase))) ||
+            reason.Contains("CREDENTIAL", StringComparison.OrdinalIgnoreCase) ||
+            reason.Contains("PAUSED_FOR_USER_HANDOFF", StringComparison.OrdinalIgnoreCase);
+
+        bool canAttachImage = screenshotAfter && includeImage && !hasSensitiveScreen && IsSessionAuthorizedForRecoveryCapture();
         if (!screenshotAfter || !IsSessionAuthorizedForRecoveryCapture())
         {
             return ErrorResponse(sb.ToString().TrimEnd());
@@ -4203,7 +5797,7 @@ public sealed class SessionController : IDisposable
                     fullResolution: false,
                     profile: SpeedProfile,
                     showGrid: true,
-                    runOcr: GetBool(batchArgs, "ocr"),
+                    runOcr: GetBool(batchArgs, "ocr") ?? _activeBatchOcrOverride,
                     enableAutoOcr: EnableNativeOcr,
                     regionX: cropL,
                     regionY: cropT,
@@ -4213,6 +5807,15 @@ public sealed class SessionController : IDisposable
                     lastClickMarker: anyClickInBatch ? _lastClickScreenPoint : null,
                     startingElementId: startId,
                     ct: ct);
+
+                // Stage 2: Register crop origin, scale, monitor, and IDs together BEFORE returning it!
+                RegisterImageCapture(cropCap, mon, registerUiIds: true);
+                if (cropCap.OcrRan)
+                {
+                    _lastOcrLines = cropCap.OcrLines;
+                    _lastOcrMonitorIndex = mon.Index;
+                    _lastOcrCaptureMs = _clock.ElapsedMs;
+                }
 
                 string cropMeta = FormatScreenMetadata(cropCap, includeUiTree: true, includeImageInfo: true, cropCap.CaptureMs);
                 return new IpcResponse
@@ -4225,11 +5828,23 @@ public sealed class SessionController : IDisposable
             }
         }
 
-        JsonElement? safeArgs = BuildWaitSeeAfterCaptureArgs(batchArgs);
-        if (!canAttachImage)
+        if (!canAttachImage && !IsOcrPermitted(GetBool(batchArgs, "ocr")))
         {
-            safeArgs = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["include_image"] = false });
+            int nextId = ReserveStartingElementId();
+            foreach (var el in liveUi.Elements) el.Id = nextId++;
+            RegisterUiSnapshotGeneration(liveUi, mon);
+            string uiOnlyMeta = FormatScreenMetadata(liveUi, includeUiTree: true, includeImageInfo: false, liveUi.UiaMs);
+            return ErrorResponse($"{sb.ToString().TrimEnd()}\n---\n{uiOnlyMeta}");
         }
+
+        var safeDict = new Dictionary<string, object?> { ["include_image"] = canAttachImage };
+        bool? batchOcr = GetBool(batchArgs, "ocr") ?? _activeBatchOcrOverride;
+        if (batchOcr.HasValue) safeDict["ocr"] = batchOcr.Value;
+        bool? batchAnn = GetBool(batchArgs, "annotate");
+        if (batchAnn.HasValue) safeDict["annotate"] = batchAnn.Value;
+        bool? batchGrid = GetBool(batchArgs, "grid");
+        if (batchGrid.HasValue) safeDict["grid"] = batchGrid.Value;
+        JsonElement? safeArgs = JsonSerializer.SerializeToElement(safeDict);
 
         var recovery = await HandleSeeScreenAsync(safeArgs, ct, skipWaitStable: true, lastClickMarker: anyClickInBatch ? _lastClickScreenPoint : null, isFollowUpCapture: true);
         return new IpcResponse
@@ -4245,22 +5860,44 @@ public sealed class SessionController : IDisposable
         MonitorInfoDto mon,
         ScreenCaptureResult? preUi,
         IReadOnlyList<OcrLineInfo> preOcr,
+        bool allowOcr,
+        ScreenCaptureResult? reusableFreshUi,
         CancellationToken ct)
     {
         int startId = ReserveStartingElementId();
-        var postUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startId);
+        ScreenCaptureResult postUi;
+        if (reusableFreshUi != null && reusableFreshUi.Monitor.Index == mon.Index)
+        {
+            postUi = reusableFreshUi;
+            int idCursor = startId;
+            foreach (var el in postUi.Elements)
+                el.Id = idCursor++;
+        }
+        else
+        {
+            postUi = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startId);
+        }
         RegisterUiSnapshotGeneration(postUi, mon);
 
-        List<OcrLineInfo> postOcr = (EnableNativeOcr && _inspection.NativeOcrAvailable)
-            ? (await _inspection.CaptureOcrOnlyAsync(mon, ct)).Lines
-            : new List<OcrLineInfo>();
-        if (postOcr.Count > 0)
+        List<OcrLineInfo> postOcr = new();
+        bool postOcrComplete = false;
+        if (allowOcr && EnableNativeOcr && _inspection.NativeOcrAvailable)
+        {
+            var postOcrRes = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+            if (postOcrRes.Completeness == OcrCompleteness.Complete)
+            {
+                postOcr = postOcrRes.Lines;
+                postOcrComplete = true;
+            }
+        }
+        if (postOcrComplete && postOcr.Count > 0)
         {
             _lastOcrLines = postOcr;
             _lastOcrMonitorIndex = mon.Index;
             _lastOcrCaptureMs = _clock.ElapsedMs;
         }
-        postUi.OcrRan = postOcr.Count > 0;
+        postUi.OcrRan = postOcrComplete && postOcr.Count > 0;
+        postUi.OcrCompleteness = postOcrComplete ? OcrCompleteness.Complete : (allowOcr ? OcrCompleteness.Failed : OcrCompleteness.Unavailable);
         postUi.OcrLines = postOcr;
 
         var curGeom = (mon.X, mon.Y, mon.Width, mon.Height);
@@ -4275,7 +5912,7 @@ public sealed class SessionController : IDisposable
         if (preUi == null || preUi.Monitor.Index != mon.Index)
         {
             return FormatCompactFreshSnapshot(postUi, includeUiTree: true, includeImageInfo: false, postUi.UiaMs,
-                "monitor or baseline scope changed — returning fresh compact baseline");
+                "monitor or baseline scope changed, returning fresh compact baseline");
         }
 
         return FormatChangesOnlyDiff(postUi, postOcr, preUi, preOcr, includeImageInfo: false, postUi.UiaMs);
@@ -4362,34 +5999,112 @@ public sealed class SessionController : IDisposable
             sb.AppendLine($"WARNING: {warning}");
 
         if (includeImageInfo)
-            sb.AppendLine($"Screenshot image size: {postUi.ImageWidth}x{postUi.ImageHeight}");
+        {
+            string gridNote = postUi.GridOverlayDrawn ? $" | {postUi.GridSpacingPx}px dual-contrast ruler grid: ON" : "";
+            string cropNote = postUi.IsCropped ? " | [ZOOMED REGION CROP]" : "";
+            sb.AppendLine($"Screenshot image size: {postUi.ImageWidth}x{postUi.ImageHeight}{gridNote}{cropNote}");
+        }
 
         string prevFg = preUi.ForegroundWindow != null ? $"\"{preUi.ForegroundWindow.Title}\" ({preUi.ForegroundWindow.ProcessName})" : "(none)";
         string currFg = postUi.ForegroundWindow != null ? $"\"{postUi.ForegroundWindow.Title}\" ({postUi.ForegroundWindow.ProcessName})" : "(none)";
-        if (!string.Equals(prevFg, currFg, StringComparison.Ordinal))
+        bool fgHandleChanged = (preUi.ForegroundWindow?.Handle ?? 0) != (postUi.ForegroundWindow?.Handle ?? 0);
+        if (!string.Equals(prevFg, currFg, StringComparison.Ordinal) || fgHandleChanged)
             sb.AppendLine($"Active window changed: {prevFg} -> {currFg}");
         else
             sb.AppendLine($"Active window: {currFg} (unchanged)");
 
-        static string ElSig(UiElementInfo e) =>
-            $"{e.ControlType}|{e.Name}|{(string.Equals(e.Value, "[password]", StringComparison.OrdinalIgnoreCase) ? "[password]" : e.Value)}|{FormatElementStates(e)}";
+        // Track opened / closed windows on this monitor
+        static string WinSig(WindowInfoDto w) => $"{w.Handle}|{w.Title}|{w.ProcessName}|{w.IsMinimized}";
+        var preWinSet = preUi.Windows.Select(WinSig).ToHashSet(StringComparer.Ordinal);
+        var postWinSet = postUi.Windows.Select(WinSig).ToHashSet(StringComparer.Ordinal);
+        var openedWins = postUi.Windows.Where(w => !preWinSet.Contains(WinSig(w)) && w.Handle != (postUi.ForegroundWindow?.Handle ?? 0)).Take(5).ToList();
+        var closedWins = preUi.Windows.Where(w => !postWinSet.Contains(WinSig(w)) && w.Handle != (preUi.ForegroundWindow?.Handle ?? 0)).Take(5).ToList();
+        if (openedWins.Count > 0)
+            sb.AppendLine($"Opened/updated windows: {string.Join(", ", openedWins.Select(w => $"\"{w.Title}\" ({w.ProcessName})"))}");
+        if (closedWins.Count > 0)
+            sb.AppendLine($"Closed windows: {string.Join(", ", closedWins.Select(w => $"\"{w.Title}\" ({w.ProcessName})"))}");
 
-        var preSigs = preUi.Elements.Select(ElSig).ToHashSet(StringComparer.Ordinal);
-        var postSigs = postUi.Elements.Select(ElSig).ToHashSet(StringComparer.Ordinal);
+        // Scoped control identity + multiset matching preserves duplicate rows, state changes, and duplicate-row removals!
+        static string SafeVal(UiElementInfo e) =>
+            string.Equals(e.Value, "[password]", StringComparison.OrdinalIgnoreCase) ? "[password]" : (e.Value ?? string.Empty);
+        static string ExactStateKey(UiElementInfo e) =>
+            $"{e.WindowHandle}|{e.ControlType}|{e.Name}|{e.AutomationId}|{e.RuntimeId}|{SafeVal(e)}|{FormatElementStates(e)}";
+        static string IdentityKey(UiElementInfo e) =>
+            $"{e.WindowHandle}|{e.ControlType}|{e.Name}|{e.AutomationId}|{e.RuntimeId}";
 
-        var changedEls = postUi.Elements
-            .Where(e => !preSigs.Contains(ElSig(e)))
-            .Take(25)
-            .ToList();
-        int removedCount = preUi.Elements.Count(e => !postSigs.Contains(ElSig(e)));
-
-        if (changedEls.Count > 0)
+        var preBuckets = new Dictionary<string, List<UiElementInfo>>(StringComparer.Ordinal);
+        foreach (var preEl in preUi.Elements)
         {
-            sb.AppendLine($"Added/changed UI elements ({changedEls.Count}):");
-            foreach (var el in changedEls)
+            string key = ExactStateKey(preEl);
+            if (!preBuckets.TryGetValue(key, out var list))
             {
-                string valPart = !string.IsNullOrEmpty(el.Value) ? $" value=\"{el.Value}\"" : "";
-                sb.AppendLine($"  [{el.Id}] {el.ControlType} \"{el.Name}\"{valPart}{FormatElementStates(el)} @({el.CenterImageX},{el.CenterImageY})");
+                list = new List<UiElementInfo>(2);
+                preBuckets[key] = list;
+            }
+            list.Add(preEl);
+        }
+
+        var unmatchedPost = new List<UiElementInfo>();
+        foreach (var postEl in postUi.Elements)
+        {
+            string key = ExactStateKey(postEl);
+            if (preBuckets.TryGetValue(key, out var list) && list.Count > 0)
+            {
+                int bestIdx = 0;
+                double bestDist = double.MaxValue;
+                for (int idx = 0; idx < list.Count; idx++)
+                {
+                    double d = double.Hypot(list[idx].CenterScreenX - postEl.CenterScreenX, list[idx].CenterScreenY - postEl.CenterScreenY);
+                    if (d < bestDist) { bestDist = d; bestIdx = idx; }
+                }
+                list.RemoveAt(bestIdx);
+            }
+            else
+            {
+                unmatchedPost.Add(postEl);
+            }
+        }
+
+        var unmatchedPre = new List<UiElementInfo>();
+        foreach (var kv in preBuckets)
+            unmatchedPre.AddRange(kv.Value);
+
+        // Pair state-changed controls with their own pre-element by scoped identity so state changes aren't double-counted as removals
+        var changedDescriptions = new List<(UiElementInfo El, string? PriorState)>(unmatchedPost.Count);
+        foreach (var postEl in unmatchedPost)
+        {
+            string idKey = IdentityKey(postEl);
+            int bestIdx = -1;
+            double bestDist = double.MaxValue;
+            for (int idx = 0; idx < unmatchedPre.Count; idx++)
+            {
+                if (!string.Equals(IdentityKey(unmatchedPre[idx]), idKey, StringComparison.Ordinal))
+                    continue;
+                double d = double.Hypot(unmatchedPre[idx].CenterScreenX - postEl.CenterScreenX, unmatchedPre[idx].CenterScreenY - postEl.CenterScreenY);
+                if (d < bestDist) { bestDist = d; bestIdx = idx; }
+            }
+
+            if (bestIdx >= 0)
+            {
+                var prior = unmatchedPre[bestIdx];
+                unmatchedPre.RemoveAt(bestIdx);
+                string prevSt = FormatElementStates(prior);
+                changedDescriptions.Add((postEl, string.IsNullOrEmpty(prevSt) ? null : prevSt.Trim()));
+            }
+            else
+            {
+                changedDescriptions.Add((postEl, null));
+            }
+        }
+
+        if (changedDescriptions.Count > 0)
+        {
+            sb.AppendLine($"Added/changed UI elements ({changedDescriptions.Count}):");
+            foreach (var (el, priorSt) in changedDescriptions.Take(25))
+            {
+                string valPart = !string.IsNullOrEmpty(el.Value) ? $" value=\"{SafeVal(el)}\"" : "";
+                string wasPart = !string.IsNullOrEmpty(priorSt) ? $" (was {priorSt})" : "";
+                sb.AppendLine($"  [{el.Id}] {el.ControlType} \"{el.Name}\"{valPart}{FormatElementStates(el)}{wasPart} @({el.CenterImageX},{el.CenterImageY})");
             }
         }
         else
@@ -4397,16 +6112,66 @@ public sealed class SessionController : IDisposable
             sb.AppendLine("Added/changed UI elements: (none)");
         }
 
-        if (removedCount > 0)
-            sb.AppendLine($"Removed UI elements: {removedCount}");
-
-        var preOcrSet = preOcr.Select(l => l.Text).ToHashSet(StringComparer.Ordinal);
-        var addedOcr = postOcr.Where(l => !preOcrSet.Contains(l.Text)).Take(20).ToList();
-        if (addedOcr.Count > 0)
+        if (unmatchedPre.Count > 0)
         {
-            sb.AppendLine($"Added/changed OCR lines ({addedOcr.Count}):");
-            foreach (var l in addedOcr)
-                sb.AppendLine($"  \"{l.Text}\" @({l.CenterImageX},{l.CenterImageY})");
+            sb.AppendLine($"Removed UI elements ({unmatchedPre.Count}):");
+            foreach (var rem in unmatchedPre.Take(15))
+            {
+                sb.AppendLine($"  - {rem.ControlType} \"{rem.Name}\"{FormatElementStates(rem)} @({rem.CenterImageX},{rem.CenterImageY})");
+            }
+        }
+
+        // Multiset diff for OCR lines when OCR ran
+        if (postOcr.Count > 0 || preOcr.Count > 0)
+        {
+            var preOcrBuckets = new Dictionary<string, List<OcrLineInfo>>(StringComparer.Ordinal);
+            foreach (var l in preOcr)
+            {
+                if (!preOcrBuckets.TryGetValue(l.Text, out var list))
+                {
+                    list = new List<OcrLineInfo>(2);
+                    preOcrBuckets[l.Text] = list;
+                }
+                list.Add(l);
+            }
+
+            var addedOcr = new List<OcrLineInfo>();
+            foreach (var l in postOcr)
+            {
+                if (preOcrBuckets.TryGetValue(l.Text, out var list) && list.Count > 0)
+                {
+                    int bestIdx = 0;
+                    double bestDist = double.MaxValue;
+                    for (int idx = 0; idx < list.Count; idx++)
+                    {
+                        double d = double.Hypot(list[idx].CenterScreenX - l.CenterScreenX, list[idx].CenterScreenY - l.CenterScreenY);
+                        if (d < bestDist) { bestDist = d; bestIdx = idx; }
+                    }
+                    list.RemoveAt(bestIdx);
+                }
+                else
+                {
+                    addedOcr.Add(l);
+                }
+            }
+
+            var removedOcr = new List<OcrLineInfo>();
+            foreach (var kv in preOcrBuckets)
+                removedOcr.AddRange(kv.Value);
+
+            if (addedOcr.Count > 0)
+            {
+                sb.AppendLine($"Added/changed OCR lines ({addedOcr.Count}):");
+                foreach (var l in addedOcr.Take(20))
+                    sb.AppendLine($"  \"{l.Text}\" @({l.CenterImageX},{l.CenterImageY})");
+            }
+
+            if (removedOcr.Count > 0)
+            {
+                sb.AppendLine($"Removed OCR lines ({removedOcr.Count}):");
+                foreach (var l in removedOcr.Take(10))
+                    sb.AppendLine($"  - \"{l.Text}\" @({l.CenterImageX},{l.CenterImageY})");
+            }
         }
 
         return sb.ToString().TrimEnd();
@@ -4653,23 +6418,23 @@ public sealed class SessionController : IDisposable
     private static bool HasTargetPoint(JsonElement? args)
     {
         if (!args.HasValue || args.Value.ValueKind != JsonValueKind.Object) return false;
-        var a = args.Value;
-        return a.TryGetProperty("element_id", out _) ||
-               a.TryGetProperty("element_name", out _) ||
-               a.TryGetProperty("automation_id", out _) ||
-               a.TryGetProperty("text", out _) ||
-               (a.TryGetProperty("x", out _) && a.TryGetProperty("y", out _));
+        return GetInt(args, "element_id") is > 0 ||
+               !string.IsNullOrWhiteSpace(GetString(args, "element_name")) ||
+               !string.IsNullOrWhiteSpace(GetString(args, "automation_id")) ||
+               !string.IsNullOrWhiteSpace(GetString(args, "control_type")) ||
+               !string.IsNullOrWhiteSpace(GetString(args, "text")) ||
+               (GetInt(args, "x").HasValue && GetInt(args, "y").HasValue);
     }
 
     private static bool HasTypeTargetPoint(JsonElement? args)
     {
         if (!args.HasValue || args.Value.ValueKind != JsonValueKind.Object) return false;
-        var a = args.Value;
-        return a.TryGetProperty("element_id", out _) ||
-               a.TryGetProperty("element_name", out _) ||
-               a.TryGetProperty("automation_id", out _) ||
-               a.TryGetProperty("target_text", out _) ||
-               (a.TryGetProperty("x", out _) && a.TryGetProperty("y", out _));
+        return GetInt(args, "element_id") is > 0 ||
+               !string.IsNullOrWhiteSpace(GetString(args, "element_name")) ||
+               !string.IsNullOrWhiteSpace(GetString(args, "automation_id")) ||
+               !string.IsNullOrWhiteSpace(GetString(args, "control_type")) ||
+               !string.IsNullOrWhiteSpace(GetString(args, "target_text")) ||
+               (GetInt(args, "x").HasValue && GetInt(args, "y").HasValue);
     }
 
     /// <summary>
@@ -4687,7 +6452,8 @@ public sealed class SessionController : IDisposable
         string nameKey = "element_name",
         string autoIdKey = "automation_id",
         string textKey = "text",
-        string nearTextKey = "near_text")
+        string nearTextKey = "near_text",
+        ScreenCaptureResult? prefetchedUi = null)
     {
         var mon = GetCurrentMonitor();
         bool hasExplicitMatchIdx = HasExplicitProperty(args, "match_index");
@@ -4715,15 +6481,27 @@ public sealed class SessionController : IDisposable
             !string.IsNullOrWhiteSpace(textTarget) || !string.IsNullOrWhiteSpace(controlType))
         {
             return await ResolveAndVerifySemanticTargetAsync(
-                mon, elName, autoId, controlType, textTarget, nearText, explicitMatchIndex, ct);
+                mon, elName, autoId, controlType, textTarget, nearText, explicitMatchIndex, ct, prefetchedUi);
         }
 
-        // 4. Pixel or normalized 0..1000 coordinates (always mapped against _lastImageCapture; rejects out-of-scope instead of clamping!)
+        // 4. Pixel or normalized 0..1000 coordinates (always mapped against valid _lastImageCapture; rejects stale crops and out-of-scope!)
         int? rawX = GetInt(args, xKey);
         int? rawY = GetInt(args, yKey);
         if (!rawX.HasValue || !rawY.HasValue)
             throw new ArgumentException($"Provide '{elementKey}', '{nameKey}', '{textKey}', or both '{xKey}' and '{yKey}'.");
 
+        if (_lastImageCapture != null && _lastImageCapture.IsCropped && !IsLastImageValidForCurrentScope(mon))
+        {
+            throw new TargetResolutionException(
+                TargetFailureKind.Stale,
+                "Last cropped image frame is stale after a mutation, window focus change, monitor switch, or session change. Capture a fresh screen/crop before clicking crop coordinates.");
+        }
+
+        bool validImageTransform = _lastImageCapture != null &&
+                                   _lastImageCapture.Monitor.Index == mon.Index &&
+                                   IsLastImageValidForCurrentScope(mon);
+
+        var activeImg = validImageTransform ? _lastImageCapture : null;
         bool normalized = GetBool(args, "normalized") ?? false;
         int physX, physY;
         if (normalized)
@@ -4735,12 +6513,12 @@ public sealed class SessionController : IDisposable
                     $"Normalized coordinate ({rawX.Value}, {rawY.Value}) is outside valid 0..1000 bounds.");
             }
 
-            if (_lastImageCapture != null && _lastImageCapture.Monitor.Index == mon.Index && _lastImageCapture.CropPhysicalWidth > 0)
+            if (activeImg != null && activeImg.CropPhysicalWidth > 0)
             {
-                physX = mon.X + _lastImageCapture.CropOffsetMonitorX +
-                    (int)Math.Round(rawX.Value / 1000.0 * _lastImageCapture.CropPhysicalWidth);
-                physY = mon.Y + _lastImageCapture.CropOffsetMonitorY +
-                    (int)Math.Round(rawY.Value / 1000.0 * _lastImageCapture.CropPhysicalHeight);
+                physX = mon.X + activeImg.CropOffsetMonitorX +
+                    (int)Math.Round(rawX.Value / 1000.0 * activeImg.CropPhysicalWidth);
+                physY = mon.Y + activeImg.CropOffsetMonitorY +
+                    (int)Math.Round(rawY.Value / 1000.0 * activeImg.CropPhysicalHeight);
             }
             else
             {
@@ -4748,18 +6526,18 @@ public sealed class SessionController : IDisposable
                 physY = mon.Y + (int)Math.Round(rawY.Value / 1000.0 * mon.Height);
             }
         }
-        else if (_lastImageCapture != null && _lastImageCapture.Monitor.Index == mon.Index)
+        else if (activeImg != null)
         {
-            if (rawX.Value < 0 || rawX.Value >= _lastImageCapture.ImageWidth ||
-                rawY.Value < 0 || rawY.Value >= _lastImageCapture.ImageHeight)
+            if (rawX.Value < 0 || rawX.Value >= activeImg.ImageWidth ||
+                rawY.Value < 0 || rawY.Value >= activeImg.ImageHeight)
             {
                 throw new TargetResolutionException(
                     TargetFailureKind.OutOfScope,
-                    $"Coordinate ({rawX.Value}, {rawY.Value}) is outside captured image bounds 0..{_lastImageCapture.ImageWidth - 1} x 0..{_lastImageCapture.ImageHeight - 1}.");
+                    $"Coordinate ({rawX.Value}, {rawY.Value}) is outside captured image bounds 0..{activeImg.ImageWidth - 1} x 0..{activeImg.ImageHeight - 1}.");
             }
 
-            physX = mon.X + _lastImageCapture.CropOffsetMonitorX + (int)Math.Round(rawX.Value * _lastImageCapture.ScaleX);
-            physY = mon.Y + _lastImageCapture.CropOffsetMonitorY + (int)Math.Round(rawY.Value * _lastImageCapture.ScaleY);
+            physX = mon.X + activeImg.CropOffsetMonitorX + (int)Math.Round(rawX.Value * activeImg.ScaleX);
+            physY = mon.Y + activeImg.CropOffsetMonitorY + (int)Math.Round(rawY.Value * activeImg.ScaleY);
         }
         else
         {
@@ -4842,16 +6620,26 @@ public sealed class SessionController : IDisposable
         }
 
         // Pre-invocation live identity & visibility recheck (with 1 bounded re-read on transient uncertainty)
+        int recordedSibCount = _lastUiCapture != null
+            ? CountSameLabelSiblings(_lastUiCapture.Elements, recorded, recorded.WindowHandle)
+            : 1;
+        bool siblingsShared = recordedSibCount > 1;
+
         ScreenCaptureResult? lastLive = null;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             lastLive = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
-            var verified = FindMatchingIdentityInLiveSnapshot(recorded, lastLive.Elements);
+            var verified = FindMatchingIdentityInLiveSnapshot(recorded, lastLive.Elements, siblingsShared);
             if (verified != null)
             {
                 int sx = verified.CenterScreenX;
                 int sy = verified.CenterScreenY;
                 EnsurePointInsideAuthorizedScope(mon, sx, sy, $"[{elId}] \"{recorded.Name}\"");
+                long ownerHandle = verified.WindowHandle != 0 ? verified.WindowHandle : (lastLive.ForegroundWindow?.Handle ?? 0);
+                _lastResolvedTargetIdentity = new ResolvedTargetIdentity(
+                    _currentSessionId, mon.Index, ownerHandle, ResolveWindowRect(lastLive, ownerHandle),
+                    verified, verified.Name, verified.AutomationId, verified.ControlType, null, null,
+                    SiblingsSharedLabel: siblingsShared, UsedExplicitMatchIndex: false, ExplicitMatchIndex: null);
                 string desc = !string.IsNullOrEmpty(verified.Name) ? $"[{elId}] \"{verified.Name}\"" : $"[{elId}] {verified.ControlType}";
                 return (sx, sy, desc, (verified.ScreenX, verified.ScreenY, verified.ScreenW, verified.ScreenH));
             }
@@ -4872,17 +6660,13 @@ public sealed class SessionController : IDisposable
             $"Pre-invocation verification failed for Element ID [{elId}] ({recorded.ControlType} \"{recorded.Name}\"): control moved, vanished, or changed identity. {observed}");
     }
 
-    private static UiElementInfo? FindMatchingIdentityInLiveSnapshot(UiElementInfo expected, IReadOnlyList<UiElementInfo> liveElements)
+    private static UiElementInfo? FindMatchingIdentityInLiveSnapshot(
+        UiElementInfo expected,
+        IReadOnlyList<UiElementInfo> liveElements,
+        bool siblingsSharedLabel = false)
     {
-        string expName = TargetResolutionEngine.NormalizeSemanticLabel(expected.Name);
-        string expAid = TargetResolutionEngine.NormalizeSemanticLabel(expected.AutomationId);
-
         var sameIdentity = liveElements
-            .Where(e =>
-                e.ControlType.Equals(expected.ControlType, StringComparison.OrdinalIgnoreCase) &&
-                (expected.WindowHandle == 0 || e.WindowHandle == 0 || e.WindowHandle == expected.WindowHandle) &&
-                TargetResolutionEngine.NormalizeSemanticLabel(e.Name) == expName &&
-                (expAid.Length == 0 || TargetResolutionEngine.NormalizeSemanticLabel(e.AutomationId) == expAid))
+            .Where(e => ElementsHaveCompatibleIdentity(expected, e))
             .Select(e => (El: e, Dist: double.Hypot(e.CenterScreenX - expected.CenterScreenX, e.CenterScreenY - expected.CenterScreenY)))
             .OrderBy(x => x.Dist)
             .ToList();
@@ -4890,9 +6674,17 @@ public sealed class SessionController : IDisposable
         if (sameIdentity.Count == 0)
             return null;
 
-        if (sameIdentity[0].Dist <= 48.0 || sameIdentity.Count == 1)
-            return sameIdentity[0].El;
+        bool hasStrongId = !string.IsNullOrWhiteSpace(expected.AutomationId) || !string.IsNullOrWhiteSpace(expected.RuntimeId);
 
+        if (sameIdentity.Count == 1)
+        {
+            // A single surviving match cannot establish identity when siblings originally shared this label and no strong unique ID exists!
+            if (siblingsSharedLabel && !hasStrongId)
+                return null;
+            return sameIdentity[0].El;
+        }
+
+        // Multiple identical-signature siblings without a row anchor cannot be safely disambiguated by proximity alone
         return null;
     }
 
@@ -4904,7 +6696,8 @@ public sealed class SessionController : IDisposable
         int ScreenW,
         int ScreenH,
         int CenterScreenX,
-        int CenterScreenY);
+        int CenterScreenY,
+        UiElementInfo? Element = null);
 
     private async Task<(int ScreenX, int ScreenY, string Description, (int X, int Y, int W, int H)? HighlightRect)> ResolveAndVerifySemanticTargetAsync(
         MonitorInfoDto mon,
@@ -4914,10 +6707,11 @@ public sealed class SessionController : IDisposable
         string? textTarget,
         string? nearText,
         int? explicitMatchIndex,
-        CancellationToken ct)
+        CancellationToken ct,
+        ScreenCaptureResult? prefetchedUi = null)
     {
-        bool allowOcr = EnableNativeOcr &&
-                        _inspection.NativeOcrAvailable &&
+        bool ocrPermitted = IsOcrPermitted();
+        bool allowOcr = ocrPermitted &&
                         string.IsNullOrWhiteSpace(autoId) &&
                         string.IsNullOrWhiteSpace(controlType);
 
@@ -4926,30 +6720,65 @@ public sealed class SessionController : IDisposable
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            var uiSnap = _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
+            var uiSnap = (attempt == 0 && prefetchedUi != null && prefetchedUi.Monitor.Index == mon.Index)
+                ? prefetchedUi
+                : _inspection.CaptureUiOnly(mon, 1280, SpeedProfile, startingElementId: 1);
             liveUia = uiSnap.Elements;
-
-            bool needOcr = !string.IsNullOrWhiteSpace(nearText)
-                ? (EnableNativeOcr && _inspection.NativeOcrAvailable)
-                : (allowOcr && (!string.IsNullOrWhiteSpace(textTarget) || !string.IsNullOrWhiteSpace(elName)));
-
-            if (needOcr)
-            {
-                var (lines, _, _) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
-                liveOcr = lines;
-                _lastOcrLines = lines;
-                _lastOcrMonitorIndex = mon.Index;
-                _lastOcrCaptureMs = _clock.ElapsedMs;
-            }
+            liveOcr = Array.Empty<OcrLineInfo>();
+            bool ocrFetchedThisAttempt = false;
 
             var fgBounds = _inspection.GetForegroundBoundsOnMonitor(mon);
             long fgHandle = uiSnap.ForegroundWindow?.Handle ?? _inspection.GetForegroundWindowHandle();
 
-            // A. Resolve unique near_text anchor if requested
+            Win32.RECT? fgMonitorRelRoi = fgBounds.HasValue
+                ? new Win32.RECT
+                {
+                    Left = Math.Clamp(fgBounds.Value.Left - mon.X, 0, mon.Width),
+                    Top = Math.Clamp(fgBounds.Value.Top - mon.Y, 0, mon.Height),
+                    Right = Math.Clamp(fgBounds.Value.Right - mon.X, 0, mon.Width),
+                    Bottom = Math.Clamp(fgBounds.Value.Bottom - mon.Y, 0, mon.Height)
+                }
+                : null;
+
+            async Task FetchOcrAsync(Win32.RECT? preferredRoi, Func<IReadOnlyList<OcrLineInfo>, bool>? roiAccept)
+            {
+                if (ocrFetchedThisAttempt) return;
+                ocrFetchedThisAttempt = true;
+                OcrCompleteness completeness;
+                if (preferredRoi.HasValue)
+                {
+                    var res = await _inspection.CaptureOcrRegionOrFullAsync(mon, preferredRoi, roiAccept, ct);
+                    liveOcr = res.Completeness is OcrCompleteness.Failed or OcrCompleteness.Unavailable
+                        ? Array.Empty<OcrLineInfo>()
+                        : res.Lines;
+                    completeness = res.Completeness;
+                }
+                else
+                {
+                    var (lines, _, _, comp) = await _inspection.CaptureOcrOnlyAsync(mon, ct);
+                    liveOcr = comp == OcrCompleteness.Complete ? lines : Array.Empty<OcrLineInfo>();
+                    completeness = comp;
+                }
+                if (completeness is OcrCompleteness.Complete or OcrCompleteness.Partial)
+                {
+                    _lastOcrLines = liveOcr.ToList();
+                    _lastOcrMonitorIndex = mon.Index;
+                    _lastOcrCaptureMs = _clock.ElapsedMs;
+                }
+            }
+
+            // A. Resolve unique near_text anchor if requested: UIA FIRST, then OCR only if UIA had 0 anchors and OCR is permitted!
             (int ScreenX, int ScreenY, int ScreenW, int ScreenH)? uniqueAnchor = null;
             if (!string.IsNullOrWhiteSpace(nearText))
             {
-                var anchors = CollectStrictAnchors(liveUia, liveOcr, nearText, fgHandle, fgBounds);
+                var anchors = CollectStrictAnchors(liveUia, Array.Empty<OcrLineInfo>(), nearText, fgHandle, fgBounds);
+                if (anchors.Count == 0 && ocrPermitted)
+                {
+                    string qAnchor = nearText!;
+                    await FetchOcrAsync(fgMonitorRelRoi, lines => TargetResolutionEngine.FindStrictOcrMatches(lines, qAnchor).Count > 0);
+                    anchors = CollectStrictAnchors(liveUia, liveOcr, nearText, fgHandle, fgBounds);
+                }
+
                 if (anchors.Count == 0)
                 {
                     if (attempt == 0)
@@ -4965,6 +6794,7 @@ public sealed class SessionController : IDisposable
 
                 if (anchors.Count > 1)
                 {
+                    _lastFocalTargetRect = ComputeUnionRect(anchors.Select(a => (a.ScreenX, a.ScreenY, a.ScreenW, a.ScreenH)));
                     string locs = string.Join("; ", anchors.Take(4).Select(a => $"\"{nearText}\" @screen({a.ScreenX + a.ScreenW / 2},{a.ScreenY + a.ScreenH / 2})"));
                     throw new TargetResolutionException(
                         TargetFailureKind.Ambiguous,
@@ -4974,9 +6804,50 @@ public sealed class SessionController : IDisposable
                 uniqueAnchor = anchors[0];
             }
 
-            // B. Collect strict candidates preserving all explicit constraints
-            var candidates = CollectStrictCandidates(
-                liveUia, liveOcr, elName, autoId, controlType, textTarget, allowOcr, fgHandle, fgBounds, uniqueAnchor);
+            // B. Start with UIA for named native controls; skip OCR whenever UIA satisfies constraints!
+            bool preferOcrFirst = !string.IsNullOrWhiteSpace(textTarget) &&
+                                  string.IsNullOrWhiteSpace(elName) &&
+                                  string.IsNullOrWhiteSpace(autoId) &&
+                                  string.IsNullOrWhiteSpace(controlType);
+
+            List<ResolvedCandidate> candidates;
+            if (preferOcrFirst && allowOcr)
+            {
+                Win32.RECT? targetRoi = uniqueAnchor.HasValue
+                    ? new Win32.RECT
+                    {
+                        Left = fgMonitorRelRoi?.Left ?? 0,
+                        Top = Math.Clamp(uniqueAnchor.Value.ScreenY - mon.Y - 120, 0, mon.Height),
+                        Right = fgMonitorRelRoi?.Right ?? mon.Width,
+                        Bottom = Math.Clamp(uniqueAnchor.Value.ScreenY + uniqueAnchor.Value.ScreenH - mon.Y + 120, 0, mon.Height)
+                    }
+                    : fgMonitorRelRoi;
+                string qText = textTarget!;
+                await FetchOcrAsync(targetRoi, lines => TargetResolutionEngine.FindStrictOcrMatches(lines, qText).Count > 0);
+                candidates = BuildOcrCandidates(liveOcr, textTarget!, fgBounds, uniqueAnchor);
+                if (candidates.Count == 0)
+                    candidates = BuildUiaCandidates(liveUia, textTarget, null, null, fgHandle, fgBounds, uniqueAnchor);
+            }
+            else
+            {
+                string? effectiveName = !string.IsNullOrWhiteSpace(elName) ? elName : textTarget;
+                candidates = BuildUiaCandidates(liveUia, effectiveName, autoId, controlType, fgHandle, fgBounds, uniqueAnchor);
+                if (candidates.Count == 0 && allowOcr && !string.IsNullOrWhiteSpace(effectiveName))
+                {
+                    Win32.RECT? targetRoi = uniqueAnchor.HasValue
+                        ? new Win32.RECT
+                        {
+                            Left = fgMonitorRelRoi?.Left ?? 0,
+                            Top = Math.Clamp(uniqueAnchor.Value.ScreenY - mon.Y - 120, 0, mon.Height),
+                            Right = fgMonitorRelRoi?.Right ?? mon.Width,
+                            Bottom = Math.Clamp(uniqueAnchor.Value.ScreenY + uniqueAnchor.Value.ScreenH - mon.Y + 120, 0, mon.Height)
+                        }
+                        : fgMonitorRelRoi;
+                    string qName = effectiveName!;
+                    await FetchOcrAsync(targetRoi, lines => TargetResolutionEngine.FindStrictOcrMatches(lines, qName).Count > 0);
+                    candidates = BuildOcrCandidates(liveOcr, effectiveName!, fgBounds, uniqueAnchor);
+                }
+            }
 
             if (candidates.Count == 0)
             {
@@ -5010,6 +6881,7 @@ public sealed class SessionController : IDisposable
             {
                 if (candidates.Count > 1)
                 {
+                    _lastFocalTargetRect = ComputeUnionRect(candidates.Select(c => (c.ScreenX, c.ScreenY, c.ScreenW, c.ScreenH)));
                     string list = string.Join("; ", candidates.Take(5).Select((c, idx) => $"[{idx}] {c.Description} @screen({c.CenterScreenX},{c.CenterScreenY})"));
                     throw new TargetResolutionException(
                         TargetFailureKind.Ambiguous,
@@ -5019,6 +6891,30 @@ public sealed class SessionController : IDisposable
             }
 
             EnsurePointInsideAuthorizedScope(mon, chosen.CenterScreenX, chosen.CenterScreenY, chosen.Description);
+            if (chosen.Element != null)
+            {
+                long ownerHandle = chosen.Element.WindowHandle != 0 ? chosen.Element.WindowHandle : fgHandle;
+                var ownerBounds = ResolveWindowRect(uiSnap, ownerHandle) ?? fgBounds;
+                AnchorEvidence? preDispatchAnchor = !string.IsNullOrWhiteSpace(nearText)
+                    ? ResolveUniqueIndependentAnchor(liveUia, liveOcr, nearText!, ownerHandle, ownerBounds, chosen.Element)
+                    : null;
+                int sibCount = CountSameLabelSiblings(liveUia, chosen.Element, ownerHandle);
+                _lastResolvedTargetIdentity = new ResolvedTargetIdentity(
+                    SessionId: _currentSessionId,
+                    MonitorIndex: mon.Index,
+                    OwningWindowHandle: ownerHandle,
+                    OwningWindowBounds: ownerBounds,
+                    Element: chosen.Element,
+                    RequestedName: elName,
+                    RequestedAutomationId: autoId,
+                    RequestedControlType: controlType,
+                    RequestedNearText: nearText,
+                    OriginalAnchorRect: preDispatchAnchor?.Rect ?? uniqueAnchor,
+                    SiblingsSharedLabel: sibCount > 1,
+                    UsedExplicitMatchIndex: explicitMatchIndex.HasValue,
+                    ExplicitMatchIndex: explicitMatchIndex,
+                    PreDispatchAnchor: preDispatchAnchor);
+            }
             return (chosen.CenterScreenX, chosen.CenterScreenY, chosen.Description, (chosen.ScreenX, chosen.ScreenY, chosen.ScreenW, chosen.ScreenH));
         }
 
@@ -5132,7 +7028,7 @@ public sealed class SessionController : IDisposable
             "uia",
             !string.IsNullOrEmpty(m.Name) ? $"UIA \"{m.Name}\" ({m.ControlType})" : $"UIA {m.ControlType}",
             m.ScreenX, m.ScreenY, m.ScreenW, m.ScreenH,
-            m.CenterScreenX, m.CenterScreenY)).ToList();
+            m.CenterScreenX, m.CenterScreenY, m)).ToList();
     }
 
     private static List<ResolvedCandidate> BuildOcrCandidates(

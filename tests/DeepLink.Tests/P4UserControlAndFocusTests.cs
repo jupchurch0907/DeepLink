@@ -246,7 +246,7 @@ internal static class P4UserControlAndFocusTests
 
     private static async Task LaunchedWindowMatchesIntendedAppIdentity_StolenFocusAndPartialInputBlockSubmissionAsync()
     {
-        // 1. Launched window must match intended app identity — unrelated new window is insufficient!
+        // 1. Launched window must match intended app identity; unrelated new window is insufficient!
         {
             using var rig = new HeadlessTestRig();
             rig.Input.NextLaunchPid = 8888;

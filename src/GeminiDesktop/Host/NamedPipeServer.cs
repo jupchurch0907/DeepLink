@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using GeminiDesktop.Models;
+using GeminiDesktop.Native;
 
 namespace GeminiDesktop.Host;
 
@@ -69,18 +70,36 @@ public sealed class NamedPipeServer : IDisposable
     private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken ct)
     {
         string? boundSessionClientId = null;
+        using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using (pipe)
         using (var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true))
         using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true })
         {
+            bool IsPipeAlive()
+            {
+                if (connCts.IsCancellationRequested || !pipe.IsConnected)
+                    return false;
+                try
+                {
+                    var h = pipe.SafePipeHandle;
+                    if (h.IsClosed || h.IsInvalid)
+                        return false;
+                    return Win32.PeekNamedPipe(h, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
             try
             {
-                while (pipe.IsConnected && !ct.IsCancellationRequested)
+                while (pipe.IsConnected && !connCts.IsCancellationRequested)
                 {
                     string? line;
                     try
                     {
-                        line = await reader.ReadLineAsync(ct);
+                        line = await reader.ReadLineAsync(connCts.Token);
                     }
                     catch
                     {
@@ -108,13 +127,71 @@ public sealed class NamedPipeServer : IDisposable
                                 _controller.RegisterClientStream(boundSessionClientId);
                             }
 
-                            resp = await _controller.HandleCommandAsync(req);
+                            if (isControlOnly)
+                            {
+                                resp = await _controller.HandleCommandAsync(req, connCts.Token);
+                            }
+                            else
+                            {
+                                if (!IsPipeAlive())
+                                {
+                                    try { connCts.Cancel(); } catch { }
+                                    break;
+                                }
+
+                                // Start independent disconnect monitoring BEFORE entering the command handler
+                                // so synchronous lookups cannot delay pipe-close detection.
+                                using var watchDone = new CancellationTokenSource();
+                                var watchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                                var disconnectWatch = Task.Run(async () =>
+                                {
+                                    watchStarted.TrySetResult();
+                                    try
+                                    {
+                                        while (!watchDone.IsCancellationRequested && !connCts.IsCancellationRequested)
+                                        {
+                                            if (!IsPipeAlive())
+                                            {
+                                                try { connCts.Cancel(); } catch { }
+                                                if (!string.IsNullOrWhiteSpace(boundSessionClientId))
+                                                    _controller.CancelClientInFlightRequests(boundSessionClientId);
+                                                break;
+                                            }
+                                            await Task.Delay(15, watchDone.Token);
+                                        }
+                                    }
+                                    catch (OperationCanceledException) { }
+                                    catch
+                                    {
+                                        try { connCts.Cancel(); } catch { }
+                                    }
+                                });
+
+                                try
+                                {
+                                    await watchStarted.Task;
+                                    if (!IsPipeAlive())
+                                    {
+                                        try { connCts.Cancel(); } catch { }
+                                        break;
+                                    }
+                                    resp = await _controller.HandleCommandAsync(req, connCts.Token, IsPipeAlive);
+                                }
+                                finally
+                                {
+                                    watchDone.Cancel();
+                                    try { await disconnectWatch; } catch { }
+                                }
+                            }
                         }
                     }
                     catch (Exception ex)
                     {
                         resp = new IpcResponse { Ok = false, Error = ex.Message };
                     }
+
+                    if (connCts.IsCancellationRequested || !pipe.IsConnected)
+                        break;
 
                     try
                     {
@@ -129,6 +206,7 @@ public sealed class NamedPipeServer : IDisposable
             }
             finally
             {
+                try { connCts.Cancel(); } catch { }
                 if (!string.IsNullOrWhiteSpace(boundSessionClientId))
                 {
                     _controller.UnregisterClientStream(boundSessionClientId);

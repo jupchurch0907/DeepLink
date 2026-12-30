@@ -36,6 +36,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
     private const int AutomationElementMode_Full = 1;
 
     // Property IDs
+    private const int UIA_RuntimeIdPropertyId = 30000;
     private const int UIA_BoundingRectanglePropertyId = 30001;
     private const int UIA_ControlTypePropertyId = 30003;
     private const int UIA_NamePropertyId = 30005;
@@ -620,6 +621,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
         string name = GetCachedBstr(elem, ElemGetCachedName).Trim();
         string autoIdRaw = GetCachedBstr(elem, ElemGetCachedAutomationId).Trim();
         string? autoId = string.IsNullOrEmpty(autoIdRaw) ? null : autoIdRaw;
+        string? runtimeId = TryGetCachedRuntimeId(elem);
         bool isPassword = ElemGetCachedIsPassword(elem, out int pw) >= 0 && pw != 0;
         bool hasFocus = ElemGetCachedHasKeyboardFocus(elem, out int foc) >= 0 && foc != 0;
 
@@ -702,6 +704,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
         {
             Id = replaceIndex >= 0 ? output[replaceIndex].Id : nextId++,
             WindowHandle = windowHandle,
+            RuntimeId = runtimeId,
             ControlType = controlTypeName,
             Name = name.Length > 80 ? name[..80] + "…" : name,
             Value = val != null && val.Length > 80 ? val[..80] + "…" : val,
@@ -764,6 +767,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
 
         int[] props =
         {
+            UIA_RuntimeIdPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_IsEnabledPropertyId,
             UIA_BoundingRectanglePropertyId,
@@ -899,6 +903,45 @@ public sealed unsafe class NativeUia3Client : IDisposable
         {
             if (ElemGetCachedPropertyValue(elem, propId, out v) < 0) return null;
             if (v.vt == VT_I4) return v.intVal;
+            return null;
+        }
+        finally
+        {
+            Win32.VariantClear((IntPtr)(&v));
+        }
+    }
+
+    private static string? TryGetCachedRuntimeId(IntPtr elem)
+    {
+        VARIANT v = default;
+        try
+        {
+            if (ElemGetCachedPropertyValue(elem, UIA_RuntimeIdPropertyId, out v) < 0)
+                return null;
+
+            if (v.vt == (VT_ARRAY | VT_I4) && v.ptrVal != IntPtr.Zero)
+            {
+                if (SafeArrayGetLBound(v.ptrVal, 1, out int lb) >= 0 &&
+                    SafeArrayGetUBound(v.ptrVal, 1, out int ub) >= 0 &&
+                    ub >= lb &&
+                    SafeArrayAccessData(v.ptrVal, out IntPtr dataPtr) >= 0)
+                {
+                    try
+                    {
+                        int count = Math.Min(ub - lb + 1, 32);
+                        int* ints = (int*)dataPtr;
+                        if (count <= 0) return null;
+                        var parts = new int[count];
+                        for (int i = 0; i < count; i++)
+                            parts[i] = ints[i];
+                        return string.Join(".", parts);
+                    }
+                    finally
+                    {
+                        SafeArrayUnaccessData(v.ptrVal);
+                    }
+                }
+            }
             return null;
         }
         finally

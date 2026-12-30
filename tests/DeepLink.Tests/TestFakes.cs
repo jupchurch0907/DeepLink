@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using GeminiDesktop.Automation;
@@ -67,7 +68,7 @@ public sealed class FakeDisplayProvider : IDisplayProvider
             {
                 Index = 1,
                 DeviceName = @"\\.\DISPLAY_TEST1",
-                Label = "Monitor 1 (Test Primary) — 1920×1080",
+                Label = "Monitor 1 (Test Primary) - 1920×1080",
                 IsPrimary = true,
                 IsSelected = true,
                 X = 0, Y = 0, Width = 1920, Height = 1080,
@@ -264,6 +265,10 @@ public sealed class FakeDesktopInputProvider : IDesktopInputProvider
         return true;
     }
 
+    public bool IsClipboardOwned(string expectedOwnedText, uint expectedSequenceNumber) =>
+        _clipboardSequence == expectedSequenceNumber &&
+        string.Equals(_clipboardText, expectedOwnedText, StringComparison.Ordinal);
+
     public bool TryRestoreClipboardIfOwned(ClipboardSnapshot prior, string expectedOwnedText, uint expectedSequenceNumber)
     {
         if (!prior.Succeeded || !prior.CanPreserve)
@@ -376,8 +381,17 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
     public int ActiveUiaSubscriptionCount { get; private set; }
     public long CpuReadbackBytes { get; private set; }
     public long OcrAreaEvaluatedPx { get; private set; }
+    public int UiaScanCount { get; private set; }
+    public int PixelBaselineCount { get; private set; }
+    public int VisualStabilityCallCount { get; private set; }
+    public bool FailOcr { get; set; }
+    public OcrCompleteness? SimulatedOcrCompleteness { get; set; }
+    public bool AssignSyntheticRuntimeIds { get; set; } = true;
+    private readonly ConditionalWeakTable<UiElementInfo, string> _syntheticRuntimeIds = new();
+    private int _nextSyntheticRuntimeSeq = 1;
     public Win32.RECT? LatestDirtyRoi { get; private set; }
     public readonly DisplayObservationBroker Broker;
+    private readonly List<CoalescedChangeSubscription> _activeUiaSubs = new();
 
     public readonly List<WindowInfoDto> Windows = new();
     public readonly List<UiElementInfo> Elements = new();
@@ -401,7 +415,17 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
     {
         CpuReadbackBytes = 0;
         OcrAreaEvaluatedPx = 0;
+        UiaScanCount = 0;
+        PixelBaselineCount = 0;
+        VisualStabilityCallCount = 0;
         LatestDirtyRoi = null;
+    }
+
+    public void EmitUiaChangeSignal()
+    {
+        if (SuppressUiaEvents) return;
+        foreach (var s in _activeUiaSubs.ToArray())
+            s.SignalFromCallback();
     }
 
     public void PublishDirtyRegion(MonitorInfoDto mon, Win32.RECT dirtyMonitorRelRect)
@@ -414,7 +438,14 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
     public CoalescedChangeSubscription SubscribeUiaChanges(MonitorInfoDto monitor, long? windowHandle = null)
     {
         ActiveUiaSubscriptionCount++;
-        return new CoalescedChangeSubscription(() => ActiveUiaSubscriptionCount = Math.Max(0, ActiveUiaSubscriptionCount - 1));
+        CoalescedChangeSubscription? sub = null;
+        sub = new CoalescedChangeSubscription(() =>
+        {
+            ActiveUiaSubscriptionCount = Math.Max(0, ActiveUiaSubscriptionCount - 1);
+            if (sub != null) _activeUiaSubs.Remove(sub);
+        });
+        _activeUiaSubs.Add(sub);
+        return sub;
     }
 
     public List<WindowInfoDto> ListWindows(int? filterMonitorIndex = null) =>
@@ -527,6 +558,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
     public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1)
     {
         OnBeforeLiveQuery?.Invoke();
+        UiaScanCount++;
         int targetW = monitor.Width > targetWidth ? targetWidth : monitor.Width;
         double ratio = (double)targetW / monitor.Width;
         int targetH = Math.Max(1, (int)Math.Round(monitor.Height * ratio));
@@ -555,21 +587,36 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         };
     }
 
-    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560)
+    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, OcrCompleteness Completeness)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560)
     {
         ct.ThrowIfCancellationRequested();
         OnBeforeLiveQuery?.Invoke();
+        if (!NativeOcrAvailable)
+            return Task.FromResult((new List<OcrLineInfo>(), 0L, "OCR-Unavailable", OcrCompleteness.Unavailable));
+        if (FailOcr)
+            return Task.FromResult((new List<OcrLineInfo>(), 1L, "OCR-Failed", OcrCompleteness.Failed));
         CpuReadbackBytes += (long)monitor.Width * monitor.Height * 4;
         OcrAreaEvaluatedPx += (long)monitor.Width * monitor.Height;
         int refW = monitor.Width > 1280 ? 1280 : monitor.Width;
         int refH = refW == monitor.Width ? monitor.Height : Math.Max(1, (int)Math.Round(monitor.Height * ((double)refW / monitor.Width)));
         double sx = (double)monitor.Width / refW;
         double sy = (double)monitor.Height / refH;
+
+        if (SimulatedOcrCompleteness is OcrCompleteness forced)
+        {
+            if (forced is OcrCompleteness.Failed or OcrCompleteness.Unavailable)
+                return Task.FromResult((new List<OcrLineInfo>(), 3L, CaptureBackendName, forced));
+            var partialLines = ProjectOcrLines(monitor, 0, 0, monitor.Width, monitor.Height, sx, sy);
+            if (forced == OcrCompleteness.Partial && partialLines.Count > 0)
+                partialLines = partialLines.Take(Math.Max(0, partialLines.Count - 1)).ToList();
+            return Task.FromResult((partialLines, 3L, CaptureBackendName, forced));
+        }
+
         var lines = ProjectOcrLines(monitor, 0, 0, monitor.Width, monitor.Height, sx, sy);
-        return Task.FromResult((lines, 5L, CaptureBackendName));
+        return Task.FromResult((lines, 5L, CaptureBackendName, OcrCompleteness.Complete));
     }
 
-    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi)> CaptureOcrRegionOrFullAsync(
+    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi, OcrCompleteness Completeness)> CaptureOcrRegionOrFullAsync(
         MonitorInfoDto monitor,
         Win32.RECT? preferredMonitorRelRoi,
         Func<IReadOnlyList<OcrLineInfo>, bool>? acceptRoiPredicate,
@@ -577,6 +624,17 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
     {
         ct.ThrowIfCancellationRequested();
         OnBeforeLiveQuery?.Invoke();
+        if (!NativeOcrAvailable)
+            return Task.FromResult((new List<OcrLineInfo>(), 0L, "OCR-Unavailable", false, OcrCompleteness.Unavailable));
+        if (FailOcr)
+            return Task.FromResult((new List<OcrLineInfo>(), 1L, "OCR-Failed", false, OcrCompleteness.Failed));
+        if (SimulatedOcrCompleteness is OcrCompleteness forcedFail &&
+            forcedFail is OcrCompleteness.Failed or OcrCompleteness.Unavailable)
+        {
+            CpuReadbackBytes += (long)monitor.Width * monitor.Height * 4;
+            OcrAreaEvaluatedPx += (long)monitor.Width * monitor.Height;
+            return Task.FromResult((new List<OcrLineInfo>(), 3L, CaptureBackendName, false, forcedFail));
+        }
 
         int refW = monitor.Width > 1280 ? 1280 : monitor.Width;
         int refH = refW == monitor.Width ? monitor.Height : Math.Max(1, (int)Math.Round(monitor.Height * ((double)refW / monitor.Width)));
@@ -603,14 +661,14 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
                 OcrAreaEvaluatedPx += roiArea;
                 var roiLines = ProjectOcrLines(monitor, rx, ry, rw, rh, sx, sy);
                 if (acceptRoiPredicate == null || acceptRoiPredicate(roiLines))
-                    return Task.FromResult((roiLines, 2L, CaptureBackendName, true));
+                    return Task.FromResult((roiLines, 2L, CaptureBackendName, true, OcrCompleteness.Partial));
             }
         }
 
         CpuReadbackBytes += (long)monitor.Width * monitor.Height * 4;
         OcrAreaEvaluatedPx += (long)monitor.Width * monitor.Height;
         var fullLines = ProjectOcrLines(monitor, 0, 0, monitor.Width, monitor.Height, sx, sy);
-        return Task.FromResult((fullLines, 5L, CaptureBackendName, false));
+        return Task.FromResult((fullLines, 5L, CaptureBackendName, false, SimulatedOcrCompleteness ?? OcrCompleteness.Complete));
     }
 
     public (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(
@@ -672,7 +730,11 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
 
         var wins = ListWindows(monitor.Index);
         var fg = wins.FirstOrDefault(w => w.IsForeground);
-        bool doOcr = NativeOcrAvailable && (runOcr == true || (runOcr != false && enableAutoOcr));
+        if (includeUiTree) UiaScanCount++;
+        bool doOcr = NativeOcrAvailable && !FailOcr && (runOcr == true || (runOcr != false && enableAutoOcr));
+        OcrCompleteness ocrStatus = !doOcr
+            ? (FailOcr ? OcrCompleteness.Failed : OcrCompleteness.Unavailable)
+            : (SimulatedOcrCompleteness ?? ((cropW < monitor.Width || cropH < monitor.Height) ? OcrCompleteness.Partial : OcrCompleteness.Complete));
         if (includeImage || doOcr)
             CpuReadbackBytes += (long)cropW * cropH * 4;
         if (doOcr)
@@ -690,14 +752,17 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
             CropPhysicalHeight = cropH,
             CaptureBackend = CaptureBackendName,
             UiaBackend = UiaBackendName,
-            OcrRan = doOcr,
+            OcrRan = doOcr && ocrStatus is OcrCompleteness.Complete or OcrCompleteness.Partial,
+            OcrCompleteness = ocrStatus,
             ElevatedForegroundWarning = (fg is { IsElevated: true })
                 ? $"ELEVATED WINDOW (UIPI): Active window \"{fg.Title}\" ({fg.ProcessName}) is running as Administrator."
                 : null,
             ImageBase64 = includeImage ? "AA==" : string.Empty,
             ImageMimeType = "image/jpeg",
             Elements = includeUiTree ? ProjectElements(monitor, cropMonX, cropMonY, cropW, cropH, scaleX, scaleY, startingElementId) : new(),
-            OcrLines = doOcr ? ProjectOcrLines(monitor, cropMonX, cropMonY, cropW, cropH, scaleX, scaleY) : new(),
+            OcrLines = (doOcr && ocrStatus is OcrCompleteness.Complete or OcrCompleteness.Partial)
+                ? ProjectOcrLines(monitor, cropMonX, cropMonY, cropW, cropH, scaleX, scaleY)
+                : new(),
             Windows = wins,
             ForegroundWindow = fg
         };
@@ -723,6 +788,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
 
     public SettleBaseline CaptureSettleBaseline(MonitorInfoDto monitor)
     {
+        PixelBaselineCount++;
         bool dxgi = CaptureBackendName.Equals("DXGI", StringComparison.OrdinalIgnoreCase);
         _lastPolledDxgiRevision = VisualRevision;
         return new SettleBaseline
@@ -740,6 +806,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         SettleBaseline? baseline = null,
         SpeedProfile profile = SpeedProfile.Standard)
     {
+        VisualStabilityCallCount++;
         long start = _clock.ElapsedMs;
         byte[] baseThumb = baseline?.ThumbRgb ?? MakeSyntheticThumb(VisualRevision);
         await _clock.DelayAsync(Math.Clamp(minWaitMs, 1, 200), ct);
@@ -761,19 +828,23 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
             clock,
             baseline,
             profile,
-            (MonitorInfoDto _, out long dirtyArea, out bool updated) =>
+            (MonitorInfoDto mon, int _, out long dirtyArea, out bool updated, out Win32.RECT unionRect) =>
             {
                 OnBeforeLiveQuery?.Invoke();
                 if (!CaptureBackendName.Equals("DXGI", StringComparison.OrdinalIgnoreCase))
                 {
                     dirtyArea = 0;
                     updated = false;
+                    unionRect = default;
                     return false;
                 }
                 bool changed = VisualRevision != _lastPolledDxgiRevision;
                 _lastPolledDxgiRevision = VisualRevision;
                 dirtyArea = changed ? 50000L : 0L;
                 updated = changed;
+                unionRect = changed
+                    ? (LatestDirtyRoi ?? new Win32.RECT { Left = 100, Top = 100, Right = 350, Bottom = 300 })
+                    : default;
                 return true;
             },
             _ =>
@@ -781,6 +852,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
                 OnBeforeLiveQuery?.Invoke();
                 return MakeSyntheticThumb(VisualRevision);
             },
+            Broker,
             ct);
     }
 
@@ -793,10 +865,16 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         {
             int cx = e.CenterScreenX, cy = e.CenterScreenY;
             if (cx < clipL || cx >= clipR || cy < clipT || cy >= clipB) continue;
+            string? resolvedRuntimeId = !string.IsNullOrWhiteSpace(e.RuntimeId)
+                ? e.RuntimeId
+                : (AssignSyntheticRuntimeIds
+                    ? _syntheticRuntimeIds.GetValue(e, obj => $"42.{(obj.WindowHandle != 0 ? obj.WindowHandle : 1)}.{Interlocked.Increment(ref _nextSyntheticRuntimeSeq)}")
+                    : null);
             list.Add(new UiElementInfo
             {
                 Id = nextId++,
                 WindowHandle = e.WindowHandle,
+                RuntimeId = resolvedRuntimeId,
                 ControlType = e.ControlType,
                 Name = e.Name,
                 Value = e.Value,
@@ -926,6 +1004,7 @@ public sealed class InMemoryIpcTransport : IIpcClientTransport
 {
     private readonly SessionController _controller;
     public string ClientId { get; }
+    public int SendCount { get; private set; }
 
     public InMemoryIpcTransport(SessionController controller, string? clientId = null)
     {
@@ -933,12 +1012,15 @@ public sealed class InMemoryIpcTransport : IIpcClientTransport
         ClientId = string.IsNullOrWhiteSpace(clientId) ? "client-primary" : clientId!;
     }
 
+    public void ResetTelemetry() => SendCount = 0;
+
     public Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken ct = default)
     {
+        SendCount++;
         request.ProtocolVersion = IpcProtocol.CurrentSafetyProtocolVersion;
         request.ClientId = string.IsNullOrWhiteSpace(request.ClientId) ? ClientId : request.ClientId;
         request.RequestId = string.IsNullOrWhiteSpace(request.RequestId) ? Guid.NewGuid().ToString("N") : request.RequestId;
-        return _controller.HandleCommandAsync(request);
+        return _controller.HandleCommandAsync(request, ct);
     }
 
     public Task CancelRequestAsync(string requestId, CancellationToken ct = default)

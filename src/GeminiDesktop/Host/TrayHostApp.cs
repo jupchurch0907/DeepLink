@@ -27,7 +27,7 @@ public sealed class TrayHostApp : IDisposable
         _trayIcon = new WinForms.NotifyIcon
         {
             Icon = _appIcon,
-            Text = "DeepLink — Windows Computer Use (Idle)",
+            Text = "DeepLink - Windows Computer Use (Idle)",
             Visible = true,
             ContextMenuStrip = BuildContextMenu()
         };
@@ -112,11 +112,11 @@ public sealed class TrayHostApp : IDisposable
         string tip = state switch
         {
             SessionState.Active => _controller.ReadOnlyObserverMode
-                ? $"DeepLink — OBSERVER (Monitor {mon.Index}) · Read-Only"
-                : $"DeepLink — ACTIVE ({_controller.SpeedProfile}, Mon {mon.Index})",
-            SessionState.PausedForUser => $"DeepLink — PAUSED (Monitor {mon.Index}) · Your Turn",
-            SessionState.AbortedByEsc => "DeepLink — Stopped by ESC",
-            _ => "DeepLink — Ready (Idle)"
+                ? $"DeepLink - OBSERVER (Monitor {mon.Index}) · Read-Only"
+                : $"DeepLink - ACTIVE ({_controller.SpeedProfile}, Mon {mon.Index})",
+            SessionState.PausedForUser => $"DeepLink - PAUSED (Monitor {mon.Index}) · Your Turn",
+            SessionState.AbortedByEsc => "DeepLink - Stopped by ESC",
+            _ => "DeepLink - Ready (Idle)"
         };
         if (tip.Length > 63) tip = tip[..63];
         try { _trayIcon.Text = tip; } catch { }

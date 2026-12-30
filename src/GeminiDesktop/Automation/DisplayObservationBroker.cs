@@ -49,14 +49,8 @@ public sealed class CoalescedChangeSubscription : IDisposable
     public async Task<bool> WaitForSignalOrPollSliceAsync(IMonotonicClock clock, int maxSliceMs, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (Interlocked.Exchange(ref _signaled, 0) == 1)
-        {
-            while (_pulse.CurrentCount > 0)
-            {
-                try { _pulse.Wait(0); } catch { break; }
-            }
+        if (TryConsumePendingSignal())
             return true;
-        }
 
         if (maxSliceMs <= 0)
             return false;
@@ -72,12 +66,66 @@ public sealed class CoalescedChangeSubscription : IDisposable
         }
 
         await clock.DelayAsync(maxSliceMs, ct);
-        bool signaledDuringSlice = Interlocked.Exchange(ref _signaled, 0) == 1;
-        while (_pulse.CurrentCount > 0)
+        return TryConsumePendingSignal();
+    }
+
+    internal bool TryConsumePendingSignal()
+    {
+        if (Interlocked.Exchange(ref _signaled, 0) == 1)
         {
-            try { _pulse.Wait(0); } catch { break; }
+            while (_pulse.CurrentCount > 0)
+            {
+                try { _pulse.Wait(0); } catch { break; }
+            }
+            return true;
         }
-        return signaledDuringSlice;
+        return false;
+    }
+
+    /// <summary>
+    /// Waits for EITHER a UIA event signal OR a display-broker change signal, with a bounded polling slice fallback.
+    /// </summary>
+    public static async Task<bool> WaitForAnySignalOrPollSliceAsync(
+        IMonotonicClock clock,
+        CoalescedChangeSubscription? first,
+        CoalescedChangeSubscription? second,
+        int maxSliceMs,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if ((first?.TryConsumePendingSignal() ?? false) || (second?.TryConsumePendingSignal() ?? false))
+            return true;
+
+        if (first == null && second == null)
+        {
+            if (maxSliceMs > 0)
+                await clock.DelayAsync(maxSliceMs, ct);
+            return false;
+        }
+        if (second == null)
+            return await first!.WaitForSignalOrPollSliceAsync(clock, maxSliceMs, ct);
+        if (first == null)
+            return await second.WaitForSignalOrPollSliceAsync(clock, maxSliceMs, ct);
+
+        if (maxSliceMs <= 0)
+            return false;
+
+        if (clock is SystemMonotonicClock)
+        {
+            using var sliceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var t1 = first.WaitForSignalOrPollSliceAsync(clock, maxSliceMs, sliceCts.Token);
+            var t2 = second.WaitForSignalOrPollSliceAsync(clock, maxSliceMs, sliceCts.Token);
+            var winner = await Task.WhenAny(t1, t2);
+            sliceCts.Cancel();
+            try { await Task.WhenAll(t1, t2); } catch (OperationCanceledException) { }
+            ct.ThrowIfCancellationRequested();
+            return winner.Status == TaskStatus.RanToCompletion && winner.Result;
+        }
+
+        await clock.DelayAsync(maxSliceMs, ct);
+        bool woke1 = first.TryConsumePendingSignal();
+        bool woke2 = second.TryConsumePendingSignal();
+        return woke1 || woke2;
     }
 
     public void Dispose()
@@ -103,7 +151,8 @@ public sealed class DisplayObservationBroker : IDisposable
     {
         public readonly object Sync = new();
         public long LatestGeneration;
-        public readonly Queue<DisplayFrameEvent> Events = new(RingCapacity);
+        public long? LastSourceGeneration;
+        public readonly List<DisplayFrameEvent> Events = new(RingCapacity);
         public readonly HashSet<CoalescedChangeSubscription> Subscribers = new();
         public readonly List<Action<bool>> StatusListeners = new();
         public int ActiveObserverScopes;
@@ -211,14 +260,28 @@ public sealed class DisplayObservationBroker : IDisposable
 
     /// <summary>
     /// Single owner poll/publish entry point: records a poll ONLY when active work is authorized,
-    /// publishes a new immutable generation when a frame change arrives, and notifies all subscribers.
+    /// coalesces updates by monitor and optional source generation into a bounded in-memory ring,
+    /// and notifies all scoped subscribers without consuming changes for other readers.
     /// </summary>
-    public DisplayFrameEvent? PublishChange(MonitorInfoDto monitor, long dirtyAreaPx, Win32.RECT dirtyUnionRect, string backend)
+    public DisplayFrameEvent? PublishChange(
+        MonitorInfoDto monitor,
+        long dirtyAreaPx,
+        Win32.RECT dirtyUnionRect,
+        string backend,
+        long? sourceGeneration = null)
     {
         if (_disposed) return null;
         var ring = _rings.GetOrAdd(monitor.Index, _ => new MonitorRing());
         DisplayFrameEvent evt;
         CoalescedChangeSubscription[] subscribers;
+
+        var clampedRect = new Win32.RECT
+        {
+            Left = Math.Clamp(dirtyUnionRect.Left, 0, Math.Max(0, monitor.Width)),
+            Top = Math.Clamp(dirtyUnionRect.Top, 0, Math.Max(0, monitor.Height)),
+            Right = Math.Clamp(dirtyUnionRect.Right, 0, Math.Max(0, monitor.Width)),
+            Bottom = Math.Clamp(dirtyUnionRect.Bottom, 0, Math.Max(0, monitor.Height))
+        };
 
         lock (ring.Sync)
         {
@@ -226,11 +289,33 @@ public sealed class DisplayObservationBroker : IDisposable
             if (dirtyAreaPx <= 0)
                 return null;
 
-            long gen = ++ring.LatestGeneration;
-            evt = new DisplayFrameEvent(gen, _clock.ElapsedMs, monitor.Index, dirtyAreaPx, dirtyUnionRect, backend);
-            if (ring.Events.Count >= RingCapacity)
-                ring.Events.Dequeue();
-            ring.Events.Enqueue(evt);
+            long nowMs = _clock.ElapsedMs;
+            if (sourceGeneration.HasValue &&
+                ring.LastSourceGeneration.HasValue &&
+                ring.LastSourceGeneration.Value == sourceGeneration.Value &&
+                ring.Events.Count > 0)
+            {
+                var prev = ring.Events[^1];
+                var merged = new Win32.RECT
+                {
+                    Left = Math.Min(prev.DirtyUnionRect.Left, clampedRect.Left),
+                    Top = Math.Min(prev.DirtyUnionRect.Top, clampedRect.Top),
+                    Right = Math.Max(prev.DirtyUnionRect.Right, clampedRect.Right),
+                    Bottom = Math.Max(prev.DirtyUnionRect.Bottom, clampedRect.Bottom)
+                };
+                long mergedArea = Math.Max(prev.DirtyAreaPx, Math.Max(dirtyAreaPx, (long)Math.Max(0, merged.Width) * Math.Max(0, merged.Height)));
+                evt = prev with { TimestampMs = nowMs, DirtyAreaPx = mergedArea, DirtyUnionRect = merged, Backend = backend };
+                ring.Events[^1] = evt;
+            }
+            else
+            {
+                long gen = ++ring.LatestGeneration;
+                ring.LastSourceGeneration = sourceGeneration;
+                evt = new DisplayFrameEvent(gen, nowMs, monitor.Index, dirtyAreaPx, clampedRect, backend);
+                if (ring.Events.Count >= RingCapacity)
+                    ring.Events.RemoveAt(0);
+                ring.Events.Add(evt);
+            }
             subscribers = ring.Subscribers.ToArray();
         }
 
@@ -238,6 +323,14 @@ public sealed class DisplayObservationBroker : IDisposable
             sub.SignalFromCallback();
 
         return evt;
+    }
+
+    public int GetBufferedEventCount(int monitorIndex)
+    {
+        if (!_rings.TryGetValue(monitorIndex, out var ring))
+            return 0;
+        lock (ring.Sync)
+            return ring.Events.Count;
     }
 
     /// <summary>
@@ -256,7 +349,7 @@ public sealed class DisplayObservationBroker : IDisposable
             if (ring.LatestGeneration <= sinceGeneration || ring.Events.Count == 0)
                 return (false, ring.LatestGeneration, 0, null);
 
-            var oldest = ring.Events.Peek();
+            var oldest = ring.Events[0];
             if (sinceGeneration > 0 && sinceGeneration < oldest.Generation - 1)
             {
                 // Consumer lagged past bounded ring capacity -> report full authorized monitor rect
@@ -316,7 +409,10 @@ public sealed class NextStepTargetPredictor
         long ForegroundWindowHandle,
         int NextStepIndex,
         IReadOnlyList<UiElementInfo> PrecomputedUiaCandidates,
-        IReadOnlyList<OcrPhraseSpan> PrecomputedOcrCandidates);
+        IReadOnlyList<OcrPhraseSpan> PrecomputedOcrCandidates,
+        long MutationVersion = 0,
+        long BrokerGeneration = 0,
+        ScreenCaptureResult? SourceSnapshot = null);
 
     private PredictionEntry? _current;
     public int PrecomputeCount { get; private set; }
@@ -338,7 +434,10 @@ public sealed class NextStepTargetPredictor
         string? controlType,
         string? textQuery,
         IReadOnlyList<UiElementInfo> authorizedUia,
-        IReadOnlyList<OcrLineInfo> authorizedOcr)
+        IReadOnlyList<OcrLineInfo> authorizedOcr,
+        long mutationVersion = 0,
+        long brokerGeneration = 0,
+        ScreenCaptureResult? sourceSnapshot = null)
     {
         _current = null;
         if (string.IsNullOrWhiteSpace(elementName) &&
@@ -358,6 +457,9 @@ public sealed class NextStepTargetPredictor
             ? TargetResolutionEngine.FindStrictOcrMatches(authorizedOcr, ocrQ!)
             : new List<OcrPhraseSpan>();
 
+        if (uiaMatches.Count == 0 && ocrMatches.Count == 0)
+            return;
+
         _current = new PredictionEntry(
             sessionId,
             uiGeneration,
@@ -365,7 +467,10 @@ public sealed class NextStepTargetPredictor
             fgWindowHandle,
             nextStepIndex,
             uiaMatches,
-            ocrMatches);
+            ocrMatches,
+            mutationVersion,
+            brokerGeneration,
+            sourceSnapshot);
         PrecomputeCount++;
     }
 
@@ -375,7 +480,9 @@ public sealed class NextStepTargetPredictor
         int currentMonitorIndex,
         long currentFgWindowHandle,
         int stepIndex,
-        out PredictionEntry? entry)
+        out PredictionEntry? entry,
+        long currentMutationVersion = 0,
+        long currentBrokerGeneration = 0)
     {
         var snap = _current;
         _current = null;
@@ -388,6 +495,8 @@ public sealed class NextStepTargetPredictor
 
         if (snap.SessionId != currentSessionId ||
             snap.UiGeneration != currentUiGeneration ||
+            snap.MutationVersion != currentMutationVersion ||
+            snap.BrokerGeneration != currentBrokerGeneration ||
             snap.MonitorIndex != currentMonitorIndex ||
             (snap.ForegroundWindowHandle != 0 && currentFgWindowHandle != 0 && snap.ForegroundWindowHandle != currentFgWindowHandle) ||
             snap.NextStepIndex != stepIndex)

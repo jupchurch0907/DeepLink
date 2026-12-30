@@ -186,8 +186,8 @@ public partial class ControlPanelWindow : Window
             ResumeBtn.Foreground = System.Windows.Media.Brushes.White;
             HardwareControlBanner.BorderBrush = new SolidColorBrush(isEscLock ? Color.FromRgb(239, 68, 68) : Color.FromRgb(251, 191, 36));
             HardwareBannerHint.Text = isEscLock
-                ? "Automation halted by ESC — click to clear lock"
-                : "Paused in Your Turn mode — click when ready to hand back";
+                ? "Automation halted by ESC: click to clear lock"
+                : "Paused in Your Turn mode: click when ready to hand back";
         }
         else
         {

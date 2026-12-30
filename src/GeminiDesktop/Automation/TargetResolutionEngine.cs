@@ -81,7 +81,7 @@ public static class TargetResolutionEngine
             {
                 '’' or '‘' or '`' or '´' => '\'',
                 '“' or '”' => '"',
-                '–' or '—' or '−' => '-',
+                '–' or '\u2014' or '−' => '-',
                 '\u00A0' or '\t' or '\r' or '\n' => ' ',
                 _ => char.ToLowerInvariant(c)
             };
@@ -397,7 +397,26 @@ public static class TargetResolutionEngine
         int anchorCy = anchor.ScreenY + anchor.ScreenH / 2;
         int anchorCx = anchor.ScreenX + anchor.ScreenW / 2;
 
-        // 1. Primary: controls on the same horizontal row (e.g. "Warehouse 2 ........ [Edit]")
+        // 1a. Primary tight band: controls strictly aligned on the same horizontal row (handles dense 36-44px tables
+        //     without pulling in adjacent rows, while still returning all genuine duplicates on the same row).
+        var strictRow = candidates
+            .Where(c =>
+            {
+                var (_, cy, ch) = selector(c);
+                int strictTol = Math.Max(14, (int)Math.Round(Math.Max(anchor.ScreenH, ch) * 0.65));
+                return Math.Abs(cy - anchorCy) <= strictTol;
+            })
+            .OrderBy(c =>
+            {
+                var (cx, cy, _) = selector(c);
+                return NativeOcrService.RowWeightedDistance(cx, cy, anchorCx, anchorCy);
+            })
+            .ToList();
+
+        if (strictRow.Count > 0)
+            return strictRow;
+
+        // 1b. Secondary horizontal band: taller multi-line rows where anchor and control are vertically offset within one row
         var sameRow = candidates
             .Where(c =>
             {

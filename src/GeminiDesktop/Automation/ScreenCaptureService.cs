@@ -19,7 +19,8 @@ public sealed class SettleBaseline
 public sealed class ScreenCaptureService : IDisposable
 {
     private readonly UiAutomationService _uia;
-    private readonly DxgiDesktopDuplicator _dxgi = new();
+    private readonly DxgiDesktopDuplicator _dxgi;
+    private readonly bool _ownsDxgi;
     private readonly NativeOcrService _ocr = new();
     private readonly DisplayObservationBroker _broker;
     private readonly string _captureDir;
@@ -42,9 +43,11 @@ public sealed class ScreenCaptureService : IDisposable
         "vmware", "virtualboxvm", "vmconnect", "wfica32", "cdviewer", "rdpclip"
     };
 
-    public ScreenCaptureService(UiAutomationService uia, IMonotonicClock? clock = null)
+    public ScreenCaptureService(UiAutomationService uia, IMonotonicClock? clock = null, DxgiDesktopDuplicator? dxgiOverride = null)
     {
         _uia = uia;
+        _dxgi = dxgiOverride ?? new DxgiDesktopDuplicator();
+        _ownsDxgi = dxgiOverride == null;
         _broker = new DisplayObservationBroker(clock ?? new SystemMonotonicClock());
         _captureDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -105,7 +108,7 @@ public sealed class ScreenCaptureService : IDisposable
     /// (up to 2560px width, zero JPEG encode). Ideal for semantic text clicks and wait_for(text)
     /// across native apps, hybrid/WebView/Rust/Electron UIs, browsers, RDP, BeyondTrust, and VMs.
     /// </summary>
-    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(
+    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, OcrCompleteness Completeness)> CaptureOcrOnlyAsync(
         MonitorInfoDto monitor,
         CancellationToken ct,
         int maxWidth = 2560) =>
@@ -114,15 +117,16 @@ public sealed class ScreenCaptureService : IDisposable
     /// <summary>
     /// P6.4 ROI-first OCR: inspects the changed or expected region first, expanding within the
     /// authorized monitor bounds only when the predicate is not yet satisfied.
+    /// Reports Partial when only a tight ROI was evaluated so absence checks never trust partial scans.
     /// </summary>
-    public async Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi)> CaptureOcrRegionOrFullAsync(
+    public async Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi, OcrCompleteness Completeness)> CaptureOcrRegionOrFullAsync(
         MonitorInfoDto monitor,
         Win32.RECT? preferredMonitorRelRoi,
         Func<IReadOnlyList<OcrLineInfo>, bool>? acceptRoiPredicate,
         CancellationToken ct)
     {
         if (!_ocr.IsAvailable)
-            return (new List<OcrLineInfo>(), 0, "None", false);
+            return (new List<OcrLineInfo>(), 0, "None", false, OcrCompleteness.Unavailable);
 
         if (preferredMonitorRelRoi.HasValue)
         {
@@ -139,17 +143,17 @@ public sealed class ScreenCaptureService : IDisposable
             long fullArea = (long)monitor.Width * monitor.Height;
             if (rw >= 48 && rh >= 32 && roiArea < fullArea * 3 / 4)
             {
-                var (roiLines, roiMs, roiBackend) = await CaptureOcrRegionCoreAsync(monitor, rx, ry, rw, rh, ct);
-                if (acceptRoiPredicate == null || acceptRoiPredicate(roiLines))
-                    return (roiLines, roiMs, roiBackend, true);
+                var (roiLines, roiMs, roiBackend, roiComp) = await CaptureOcrRegionCoreAsync(monitor, rx, ry, rw, rh, ct);
+                if (roiComp == OcrCompleteness.Complete && (acceptRoiPredicate == null || acceptRoiPredicate(roiLines)))
+                    return (roiLines, roiMs, roiBackend, true, OcrCompleteness.Partial);
             }
         }
 
-        var (fullLines, fullMs, fullBackend) = await CaptureOcrRegionCoreAsync(monitor, 0, 0, monitor.Width, monitor.Height, ct);
-        return (fullLines, fullMs, fullBackend, false);
+        var (fullLines, fullMs, fullBackend, fullComp) = await CaptureOcrRegionCoreAsync(monitor, 0, 0, monitor.Width, monitor.Height, ct);
+        return (fullLines, fullMs, fullBackend, false, fullComp);
     }
 
-    private async Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrRegionCoreAsync(
+    private async Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, OcrCompleteness Completeness)> CaptureOcrRegionCoreAsync(
         MonitorInfoDto monitor,
         int cropMonX,
         int cropMonY,
@@ -159,7 +163,7 @@ public sealed class ScreenCaptureService : IDisposable
         int maxWidth = 2560)
     {
         if (!_ocr.IsAvailable)
-            return (new List<OcrLineInfo>(), 0, "None");
+            return (new List<OcrLineInfo>(), 0, "None", OcrCompleteness.Unavailable);
 
         var sw = Stopwatch.StartNew();
         using var raw = GrabCropBitmap(monitor, cropMonX, cropMonY, cropW, cropH, out string backend);
@@ -177,9 +181,9 @@ public sealed class ScreenCaptureService : IDisposable
         Bitmap ocrBmp = (ocrW == raw.Width && ocrH == raw.Height) ? raw : ResizeCrisp(raw, ocrW, ocrH);
         try
         {
-            var lines = await _ocr.RecognizeAsync(ocrBmp, monitor, cropMonX, cropMonY, ocrToPhysX, ocrToPhysY, imgScaleX, imgScaleY, ct);
+            var ocrRes = await _ocr.RecognizeWithStatusAsync(ocrBmp, monitor, cropMonX, cropMonY, ocrToPhysX, ocrToPhysY, imgScaleX, imgScaleY, ct);
             sw.Stop();
-            return (lines, sw.ElapsedMilliseconds, backend);
+            return (ocrRes.Lines, sw.ElapsedMilliseconds, backend, ocrRes.Completeness);
         }
         finally
         {
@@ -405,7 +409,7 @@ public sealed class ScreenCaptureService : IDisposable
             : null;
 
         long ocrMs = 0;
-        Task<List<OcrLineInfo>>? ocrTask = null;
+        Task<OcrRecognitionResult>? ocrTask = null;
         if (shouldRunOcr && rawBmp != null)
         {
             const int maxOcrWidth = 2560;
@@ -439,11 +443,15 @@ public sealed class ScreenCaptureService : IDisposable
                 ocrTask = Task.Run(async () =>
                 {
                     var swOcr = Stopwatch.StartNew();
-                    var res = await _ocr.RecognizeAsync(ocrSoftBmp, monitor, cropMonX, cropMonY, ox, oy, scaleX, scaleY, ct);
+                    var res = await _ocr.RecognizeWithStatusAsync(ocrSoftBmp, monitor, cropMonX, cropMonY, ox, oy, scaleX, scaleY, ct);
                     swOcr.Stop();
                     ocrMs = swOcr.ElapsedMilliseconds;
                     return res;
                 }, ct);
+            }
+            else
+            {
+                ocrTask = Task.FromResult(new OcrRecognitionResult(new List<OcrLineInfo>(), OcrCompleteness.Failed, "Could not create SoftwareBitmap for OCR."));
             }
         }
 
@@ -460,7 +468,13 @@ public sealed class ScreenCaptureService : IDisposable
         try
         {
             var elements = await uiaTask;
-            var ocrLines = ocrTask != null ? await ocrTask : new List<OcrLineInfo>();
+            var ocrResult = ocrTask != null
+                ? await ocrTask
+                : new OcrRecognitionResult(new List<OcrLineInfo>(), OcrCompleteness.Unavailable);
+            var ocrLines = ocrResult.Lines;
+            var ocrCompleteness = shouldRunOcr
+                ? (isRegionCrop && ocrResult.Completeness == OcrCompleteness.Complete ? OcrCompleteness.Partial : ocrResult.Completeness)
+                : OcrCompleteness.Unavailable;
 
             bool effectiveGrid = includeImage && (showGrid ?? (isBrowserOrCanvas || isElevatedFg || elements.Count < 8 || isRegionCrop));
             int gridStep = (isRegionCrop && Math.Max(targetW, targetH) <= 700) ? 50 : 100;
@@ -540,6 +554,7 @@ public sealed class ScreenCaptureService : IDisposable
                 UiaMs = uiaMs,
                 OcrMs = ocrMs,
                 OcrRan = shouldRunOcr,
+                OcrCompleteness = ocrCompleteness,
                 LastClickImageX = lastClickImgX,
                 LastClickImageY = lastClickImgY,
                 ElevatedForegroundWarning = BuildElevatedWarning(fgWin),
@@ -561,7 +576,7 @@ public sealed class ScreenCaptureService : IDisposable
 
     private Bitmap GrabCropBitmap(MonitorInfoDto monitor, int cropMonX, int cropMonY, int cropW, int cropH, out string backend)
     {
-        if (_dxgi.TryCaptureCrop(monitor, cropMonX, cropMonY, cropW, cropH, out var dxgiBmp) && dxgiBmp != null)
+        if (TryCaptureDxgiCropAndPublish(_dxgi, _broker, monitor, cropMonX, cropMonY, cropW, cropH, out var dxgiBmp) && dxgiBmp != null)
         {
             backend = "DXGI";
             return dxgiBmp;
@@ -582,6 +597,25 @@ public sealed class ScreenCaptureService : IDisposable
         return rawBmp;
     }
 
+    public static bool TryCaptureDxgiCropAndPublish(
+        DxgiDesktopDuplicator dxgi,
+        DisplayObservationBroker broker,
+        MonitorInfoDto monitor,
+        int cropMonX,
+        int cropMonY,
+        int cropW,
+        int cropH,
+        out Bitmap? bitmap)
+    {
+        if (dxgi.TryCaptureCrop(monitor, cropMonX, cropMonY, cropW, cropH, out bitmap, out long dirtyArea, out var dirtyUnion, out bool frameUpdated) && bitmap != null)
+        {
+            if (frameUpdated && dirtyArea > 0)
+                broker.PublishChange(monitor, dirtyArea, dirtyUnion, "DXGI");
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// Captures a lightweight pre-action baseline so WaitForVisualStabilityAsync can distinguish
     /// "action finished and settled on NEW UI" from "slow web page hasn't started painting yet".
@@ -595,14 +629,16 @@ public sealed class ScreenCaptureService : IDisposable
         return new SettleBaseline { DxgiActive = dxgiOk, ThumbRgb = thumb };
     }
 
+    public delegate bool TryPollDxgiDirtyWithRectDelegate(MonitorInfoDto monitor, int waitTimeoutMs, out long dirtyArea, out bool updated, out Win32.RECT dirtyUnionRect);
+
     /// <summary>
     /// Hardware-accelerated visual settle:
     /// - Uses DXGI dirty-rect metadata (zero CPU pixel copies, <1ms/poll) when available,
-    ///   falling back to direct GDI StretchBlt into a 96x54 DIB (zero full-res allocations!).
-    /// - Compares against pre-action baseline so web navigations aren't snapped prematurely.
-    /// - Detects animated plateaus (blinking carets, videos, small spinners) so clicks never burn full timeout.
+    ///   publishing actual dirty rectangles to DisplayObservationBroker on every observed frame change.
+    /// - Falls back to direct GDI StretchBlt into a 96x54 DIB (zero full-res allocations!) and publishes
+    ///   the bounding rectangle of changed thumbnail cells to DisplayObservationBroker.
     /// </summary>
-    public async Task<(int ElapsedMs, bool SawVisualChange)> WaitForVisualStabilityAsync(
+    public Task<(int ElapsedMs, bool SawVisualChange)> WaitForVisualStabilityAsync(
         MonitorInfoDto monitor,
         int minWaitMs,
         int maxWaitMs,
@@ -610,9 +646,38 @@ public sealed class ScreenCaptureService : IDisposable
         SettleBaseline? baseline = null,
         SpeedProfile profile = SpeedProfile.Standard)
     {
-        var sw = Stopwatch.StartNew();
+        return WaitForVisualStabilityCoreAsync(
+            monitor,
+            minWaitMs,
+            maxWaitMs,
+            new SystemMonotonicClock(),
+            baseline,
+            profile,
+            (MonitorInfoDto mon, int waitMs, out long dirtyArea, out bool updated, out Win32.RECT unionRect) =>
+                _dxgi.TryPollDirtyRects(mon, waitMs, out dirtyArea, out _, out updated, out unionRect),
+            SampleThumbnailFastGdi,
+            _broker,
+            ct);
+    }
+
+    public static async Task<(int ElapsedMs, bool SawVisualChange)> WaitForVisualStabilityCoreAsync(
+        MonitorInfoDto monitor,
+        int minWaitMs,
+        int maxWaitMs,
+        IMonotonicClock clock,
+        SettleBaseline? baseline,
+        SpeedProfile profile,
+        TryPollDxgiDirtyWithRectDelegate tryPollDxgi,
+        Func<MonitorInfoDto, byte[]?> sampleThumbGdi,
+        DisplayObservationBroker? broker,
+        CancellationToken ct)
+    {
+        long startMs = clock.ElapsedMs;
         int initialDelay = Math.Clamp(minWaitMs, 20, 1200);
-        await InputEngine.PreciseDelayAsync(initialDelay, ct);
+        if (clock is SystemMonotonicClock)
+            await InputEngine.PreciseDelayAsync(initialDelay, ct);
+        else
+            await clock.DelayAsync(initialDelay, ct);
 
         int capMs = Math.Clamp(maxWaitMs, initialDelay + 120, 6000);
         int responseWaitCap = profile == SpeedProfile.Hyperdrive
@@ -623,17 +688,26 @@ public sealed class ScreenCaptureService : IDisposable
         long significantDirtyPx = Math.Max(2200, (long)(monitor.Width * monitor.Height * 0.0012));
 
         // Fast Path: DXGI dirty-rect hardware event polling
-        if (_dxgi.TryPollDirtyRects(monitor, 0, out long initDirtyArea, out _, out bool initUpdated))
+        if (tryPollDxgi(monitor, 0, out long initDirtyArea, out bool initUpdated, out var initUnionRect))
         {
+            if (initUpdated && initDirtyArea > 0)
+                broker?.PublishChange(monitor, initDirtyArea, initUnionRect, "DXGI");
+
             bool sawChange = initUpdated && initDirtyArea >= significantDirtyPx;
             int quietStreak = 0;
             int smallAnimStreak = 0;
 
-            while (sw.ElapsedMilliseconds < capMs)
+            while (clock.ElapsedMs - startMs < capMs)
             {
                 ct.ThrowIfCancellationRequested();
-                bool ok = _dxgi.TryPollDirtyRects(monitor, pollIntervalMs, out long dirtyArea, out _, out bool updated);
+                bool ok = tryPollDxgi(monitor, pollIntervalMs, out long dirtyArea, out bool updated, out var unionRect);
                 if (!ok) break; // fallback below if DXGI lost access mid-wait
+
+                if (!(clock is SystemMonotonicClock))
+                    await clock.DelayAsync(pollIntervalMs, ct);
+
+                if (updated && dirtyArea > 0)
+                    broker?.PublishChange(monitor, dirtyArea, unionRect, "DXGI");
 
                 if (updated && dirtyArea >= significantDirtyPx)
                 {
@@ -645,7 +719,7 @@ public sealed class ScreenCaptureService : IDisposable
                     {
                         smallAnimStreak++;
                         if (smallAnimStreak >= 5)
-                            return ((int)sw.ElapsedMilliseconds, true);
+                            return ((int)(clock.ElapsedMs - startMs), true);
                     }
                     else
                     {
@@ -656,40 +730,54 @@ public sealed class ScreenCaptureService : IDisposable
                 {
                     quietStreak++;
                     if (sawChange && quietStreak >= 2)
-                        return ((int)sw.ElapsedMilliseconds, true);
+                        return ((int)(clock.ElapsedMs - startMs), true);
 
-                    if (!sawChange && sw.ElapsedMilliseconds >= responseWaitCap)
-                        return ((int)sw.ElapsedMilliseconds, false);
+                    if (!sawChange && clock.ElapsedMs - startMs >= responseWaitCap)
+                        return ((int)(clock.ElapsedMs - startMs), false);
                 }
             }
 
-            return ((int)sw.ElapsedMilliseconds, sawChange);
+            return ((int)(clock.ElapsedMs - startMs), sawChange);
         }
 
         // Fallback Path: Direct GDI StretchBlt into 96x54 buffer (zero full-res Bitmap allocations!)
         byte[]? baseThumb = baseline?.ThumbRgb;
-        byte[]? prev = SampleThumbnailFastGdi(monitor);
-        if (prev == null) return ((int)sw.ElapsedMilliseconds, false);
+        byte[]? prev = sampleThumbGdi(monitor);
+        if (prev == null) return ((int)(clock.ElapsedMs - startMs), false);
 
-        bool gdiSawChange = baseThumb != null && baseThumb.Length == prev.Length &&
-                            CountChangedSamplePixels(baseThumb, prev, channelThreshold: 16) >= 8;
+        bool gdiSawChange = false;
+        if (baseThumb != null && baseThumb.Length == prev.Length)
+        {
+            var (initDelta, initGdiRect, initGdiArea) = MeasureChangedThumbRegion(baseThumb, prev, 16, monitor);
+            if (initDelta >= 8)
+            {
+                gdiSawChange = true;
+                broker?.PublishChange(monitor, initGdiArea, initGdiRect, "GDI");
+            }
+        }
+
         int gdiStableStreak = 0;
         int gdiSmallAnimStreak = 0;
 
-        while (sw.ElapsedMilliseconds < capMs)
+        while (clock.ElapsedMs - startMs < capMs)
         {
-            await InputEngine.PreciseDelayAsync(pollIntervalMs, ct);
-            byte[]? curr = SampleThumbnailFastGdi(monitor);
+            if (clock is SystemMonotonicClock)
+                await InputEngine.PreciseDelayAsync(pollIntervalMs, ct);
+            else
+                await clock.DelayAsync(pollIntervalMs, ct);
+
+            byte[]? curr = sampleThumbGdi(monitor);
             if (curr == null || curr.Length != prev.Length)
                 break;
 
-            int delta = CountChangedSamplePixels(prev, curr, channelThreshold: 18);
+            var (delta, gdiRect, gdiArea) = MeasureChangedThumbRegion(prev, curr, 18, monitor);
             prev = curr;
 
             if (delta >= 7)
             {
                 gdiSawChange = true;
                 gdiStableStreak = 0;
+                broker?.PublishChange(monitor, gdiArea, gdiRect, "GDI");
                 if (delta < 35)
                 {
                     gdiSmallAnimStreak++;
@@ -706,19 +794,20 @@ public sealed class ScreenCaptureService : IDisposable
                 gdiStableStreak++;
                 if (gdiSawChange && gdiStableStreak >= 2)
                     break;
-                if (!gdiSawChange && sw.ElapsedMilliseconds >= responseWaitCap)
+                if (!gdiSawChange && clock.ElapsedMs - startMs >= responseWaitCap)
                     break;
             }
         }
 
-        return ((int)sw.ElapsedMilliseconds, gdiSawChange);
+        return ((int)(clock.ElapsedMs - startMs), gdiSawChange);
     }
 
     public delegate bool TryPollDxgiDirtyDelegate(MonitorInfoDto monitor, out long dirtyArea, out bool updated);
 
     /// <summary>
     /// Explicit wait for a visual screen update within the full caller-specified monotonic deadline
-    /// (survives post-action short settle caps and 6s ceilings; works on both DXGI and GDI backends).
+    /// (survives post-action short settle caps and 6s ceilings; works on both DXGI and GDI backends,
+    /// feeding observed dirty rectangles to DisplayObservationBroker).
     /// </summary>
     public Task<(bool Changed, int ElapsedMs)> WaitForExplicitVisualChangeAsync(
         MonitorInfoDto monitor,
@@ -734,13 +823,14 @@ public sealed class ScreenCaptureService : IDisposable
             clock,
             baseline,
             profile,
-            (MonitorInfoDto mon, out long dirtyArea, out bool updated) =>
-                _dxgi.TryPollDirtyRects(mon, 0, out dirtyArea, out _, out updated),
+            (MonitorInfoDto mon, int waitMs, out long dirtyArea, out bool updated, out Win32.RECT unionRect) =>
+                _dxgi.TryPollDirtyRects(mon, waitMs, out dirtyArea, out _, out updated, out unionRect),
             SampleThumbnailFastGdi,
+            _broker,
             ct);
     }
 
-    public static async Task<(bool Changed, int ElapsedMs)> WaitForExplicitVisualChangeCoreAsync(
+    public static Task<(bool Changed, int ElapsedMs)> WaitForExplicitVisualChangeCoreAsync(
         MonitorInfoDto monitor,
         int timeoutMs,
         IMonotonicClock clock,
@@ -748,6 +838,32 @@ public sealed class ScreenCaptureService : IDisposable
         SpeedProfile profile,
         TryPollDxgiDirtyDelegate tryPollDxgi,
         Func<MonitorInfoDto, byte[]?> sampleThumbGdi,
+        CancellationToken ct) =>
+        WaitForExplicitVisualChangeCoreAsync(
+            monitor,
+            timeoutMs,
+            clock,
+            baseline,
+            profile,
+            (MonitorInfoDto mon, int _, out long dirtyArea, out bool updated, out Win32.RECT unionRect) =>
+            {
+                bool ok = tryPollDxgi(mon, out dirtyArea, out updated);
+                unionRect = new Win32.RECT { Left = 0, Top = 0, Right = mon.Width, Bottom = mon.Height };
+                return ok;
+            },
+            sampleThumbGdi,
+            broker: null,
+            ct);
+
+    public static async Task<(bool Changed, int ElapsedMs)> WaitForExplicitVisualChangeCoreAsync(
+        MonitorInfoDto monitor,
+        int timeoutMs,
+        IMonotonicClock clock,
+        SettleBaseline? baseline,
+        SpeedProfile profile,
+        TryPollDxgiDirtyWithRectDelegate tryPollDxgi,
+        Func<MonitorInfoDto, byte[]?> sampleThumbGdi,
+        DisplayObservationBroker? broker,
         CancellationToken ct)
     {
         long startMs = clock.ElapsedMs;
@@ -758,21 +874,28 @@ public sealed class ScreenCaptureService : IDisposable
 
         SettleBaseline effectiveBase = baseline ?? new SettleBaseline
         {
-            DxgiActive = tryPollDxgi(monitor, out _, out _),
+            DxgiActive = tryPollDxgi(monitor, 0, out _, out _, out _),
             ThumbRgb = sampleThumbGdi(monitor)
         };
 
         // Fast Path: DXGI dirty-rect hardware polling
-        if (effectiveBase.DxgiActive && tryPollDxgi(monitor, out long initDirty, out bool initUpd))
+        if (effectiveBase.DxgiActive && tryPollDxgi(monitor, 0, out long initDirty, out bool initUpd, out var initUnion))
         {
+            if (initUpd && initDirty > 0)
+                broker?.PublishChange(monitor, initDirty, initUnion, "DXGI");
+
             bool sawChange = initUpd && initDirty >= significantDirtyPx;
             if (!sawChange && baseline?.ThumbRgb != null)
             {
                 byte[]? initThumb = sampleThumbGdi(monitor);
-                if (initThumb != null && initThumb.Length == baseline.ThumbRgb.Length &&
-                    CountChangedSamplePixels(baseline.ThumbRgb, initThumb, channelThreshold: 16) >= 8)
+                if (initThumb != null && initThumb.Length == baseline.ThumbRgb.Length)
                 {
-                    sawChange = true;
+                    var (initDelta, initGdiRect, initGdiArea) = MeasureChangedThumbRegion(baseline.ThumbRgb, initThumb, 16, monitor);
+                    if (initDelta >= 8)
+                    {
+                        sawChange = true;
+                        broker?.PublishChange(monitor, initGdiArea, initGdiRect, "GDI");
+                    }
                 }
             }
 
@@ -787,12 +910,15 @@ public sealed class ScreenCaptureService : IDisposable
 
                 await clock.DelayAsync((int)Math.Min(pollMs, remaining), ct);
 
-                bool ok = tryPollDxgi(monitor, out long dirtyArea, out bool updated);
+                bool ok = tryPollDxgi(monitor, 0, out long dirtyArea, out bool updated, out var dirtyUnion);
                 if (!ok)
                 {
                     dxgiLost = true;
                     break;
                 }
+
+                if (updated && dirtyArea > 0)
+                    broker?.PublishChange(monitor, dirtyArea, dirtyUnion, "DXGI");
 
                 if (updated && dirtyArea >= significantDirtyPx)
                 {
@@ -823,8 +949,16 @@ public sealed class ScreenCaptureService : IDisposable
 
         byte[]? initCurr = baseline?.ThumbRgb != null ? sampleThumbGdi(monitor) : baseThumb;
         byte[] prev = initCurr ?? baseThumb;
-        bool gdiSawChange = initCurr != null && initCurr.Length == baseThumb.Length &&
-                            CountChangedSamplePixels(baseThumb, initCurr, channelThreshold: 16) >= 8;
+        bool gdiSawChange = false;
+        if (initCurr != null && initCurr.Length == baseThumb.Length)
+        {
+            var (initD, initR, initA) = MeasureChangedThumbRegion(baseThumb, initCurr, 16, monitor);
+            if (initD >= 8)
+            {
+                gdiSawChange = true;
+                broker?.PublishChange(monitor, initA, initR, "GDI");
+            }
+        }
         int gdiQuiet = 0;
 
         while (clock.ElapsedMs < deadlineMs)
@@ -838,14 +972,18 @@ public sealed class ScreenCaptureService : IDisposable
             byte[]? curr = sampleThumbGdi(monitor);
             if (curr != null && curr.Length == prev.Length)
             {
-                int deltaFromBase = CountChangedSamplePixels(baseThumb, curr, channelThreshold: 16);
-                int deltaStep = CountChangedSamplePixels(prev, curr, channelThreshold: 18);
+                var (deltaFromBase, rectFromBase, areaFromBase) = MeasureChangedThumbRegion(baseThumb, curr, 16, monitor);
+                var (deltaStep, rectStep, areaStep) = MeasureChangedThumbRegion(prev, curr, 18, monitor);
                 prev = curr;
 
                 if (deltaStep >= 7 || (!gdiSawChange && deltaFromBase >= 8))
                 {
                     gdiSawChange = true;
                     gdiQuiet = 0;
+                    if (deltaStep >= 7)
+                        broker?.PublishChange(monitor, areaStep, rectStep, "GDI");
+                    else
+                        broker?.PublishChange(monitor, areaFromBase, rectFromBase, "GDI");
                 }
                 else if (gdiSawChange)
                 {
@@ -860,7 +998,7 @@ public sealed class ScreenCaptureService : IDisposable
     }
 
     /// <summary>
-    /// Direct GDI StretchBlt from screen HDC into a tiny 96x54 DIB — ~2-5ms with zero full-res allocation.
+    /// Direct GDI StretchBlt from screen HDC into a tiny 96x54 DIB (~2-5ms with zero full-res allocation).
     /// </summary>
     private static byte[]? SampleThumbnailFastGdi(MonitorInfoDto monitor)
     {
@@ -1125,6 +1263,64 @@ public sealed class ScreenCaptureService : IDisposable
         return null;
     }
 
+    private static (int ChangedCells, Win32.RECT MonitorRelRect, long AreaPx) MeasureChangedThumbRegion(
+        byte[] a,
+        byte[] b,
+        int channelThreshold,
+        MonitorInfoDto monitor)
+    {
+        const int sampleW = 96;
+        const int sampleH = 54;
+        int expectedStride = ((sampleW * 3 + 3) / 4) * 4;
+        bool isFullGrid = a.Length == expectedStride * sampleH && b.Length == a.Length;
+
+        if (!isFullGrid)
+        {
+            int count = CountChangedSamplePixels(a, b, channelThreshold);
+            var full = new Win32.RECT { Left = 0, Top = 0, Right = monitor.Width, Bottom = monitor.Height };
+            long area = count > 0 ? Math.Max(4096L, (long)monitor.Width * monitor.Height * count / Math.Max(1, a.Length / 3)) : 0;
+            return (count, full, area);
+        }
+
+        int changed = 0;
+        int minX = sampleW, minY = sampleH, maxX = -1, maxY = -1;
+        for (int y = 0; y < sampleH; y++)
+        {
+            int rowOff = y * expectedStride;
+            for (int x = 0; x < sampleW; x++)
+            {
+                int i = rowOff + x * 3;
+                if (Math.Abs(a[i] - b[i]) > channelThreshold ||
+                    Math.Abs(a[i + 1] - b[i + 1]) > channelThreshold ||
+                    Math.Abs(a[i + 2] - b[i + 2]) > channelThreshold)
+                {
+                    changed++;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+
+        if (changed == 0 || maxX < minX || maxY < minY)
+            return (0, default, 0);
+
+        int l = (int)Math.Floor(minX * (double)monitor.Width / sampleW);
+        int t = (int)Math.Floor(minY * (double)monitor.Height / sampleH);
+        int r = (int)Math.Ceiling((maxX + 1) * (double)monitor.Width / sampleW);
+        int bot = (int)Math.Ceiling((maxY + 1) * (double)monitor.Height / sampleH);
+        var rect = new Win32.RECT
+        {
+            Left = Math.Clamp(l, 0, monitor.Width),
+            Top = Math.Clamp(t, 0, monitor.Height),
+            Right = Math.Clamp(r, 0, monitor.Width),
+            Bottom = Math.Clamp(bot, 0, monitor.Height)
+        };
+        long areaPx = (long)Math.Max(1, rect.Width) * Math.Max(1, rect.Height);
+        return (changed, rect, areaPx);
+    }
+
     private static int CountChangedSamplePixels(byte[] a, byte[] b, int channelThreshold)
     {
         int changed = 0;
@@ -1174,6 +1370,7 @@ public sealed class ScreenCaptureService : IDisposable
     public void Dispose()
     {
         _broker.Dispose();
-        _dxgi.Dispose();
+        if (_ownsDxgi)
+            _dxgi.Dispose();
     }
 }

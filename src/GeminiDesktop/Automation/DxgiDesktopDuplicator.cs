@@ -329,9 +329,24 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
         int cropMonY,
         int cropW,
         int cropH,
-        out Bitmap? bitmap)
+        out Bitmap? bitmap) =>
+        TryCaptureCrop(monitor, cropMonX, cropMonY, cropW, cropH, out bitmap, out _, out _, out _);
+
+    public bool TryCaptureCrop(
+        MonitorInfoDto monitor,
+        int cropMonX,
+        int cropMonY,
+        int cropW,
+        int cropH,
+        out Bitmap? bitmap,
+        out long dirtyAreaPx,
+        out Win32.RECT dirtyUnionRect,
+        out bool frameUpdated)
     {
         bitmap = null;
+        dirtyAreaPx = 0;
+        dirtyUnionRect = default;
+        frameUpdated = false;
         if (_disposed || string.IsNullOrWhiteSpace(monitor.DeviceName))
             return false;
 
@@ -346,6 +361,7 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
             {
                 long lastPresentTime;
                 uint accumFrames;
+                uint metadataBytes;
                 IntPtr resource;
                 int hr;
 
@@ -353,13 +369,14 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
                 {
                     hr = _customAdapter.AcquireNextFrame(
                         session.Duplication, (uint)(pass == 0 ? maxWait : 0),
-                        out lastPresentTime, out accumFrames, out _, out resource);
+                        out lastPresentTime, out accumFrames, out metadataBytes, out resource);
                 }
                 else
                 {
                     hr = DuplAcquireNextFrame(session.Duplication, (uint)(pass == 0 ? maxWait : 0), out var info, out resource);
                     lastPresentTime = info.LastPresentTime;
                     accumFrames = info.AccumulatedFrames;
+                    metadataBytes = info.TotalMetadataBufferSize;
                 }
 
                 if (hr == DXGI_ERROR_WAIT_TIMEOUT)
@@ -380,6 +397,22 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
                     bool hasDesktopPixels = lastPresentTime != 0 || accumFrames > 0 || !session.HasGpuOwnedFrame;
                     if (hasDesktopPixels)
                     {
+                        frameUpdated = true;
+                        if (metadataBytes > 0)
+                        {
+                            var (area, _, unionRect) = _customAdapter != null
+                                ? _customAdapter.ReadDirtyRects(session.Duplication, metadataBytes, session.Width, session.Height)
+                                : ReadDirtyRectArea(session.Duplication, metadataBytes, session.Width, session.Height);
+                            dirtyAreaPx = area;
+                            dirtyUnionRect = unionRect;
+                        }
+                        else
+                        {
+                            dirtyAreaPx = (long)session.Width * session.Height;
+                            dirtyUnionRect = new Win32.RECT { Left = 0, Top = 0, Right = session.Width, Bottom = session.Height };
+                        }
+                        session.LastDirtyUnion = dirtyUnionRect;
+
                         bool gpuCopied = _customAdapter != null
                             ? _customAdapter.CopyToGpuOwnedTexture(session.Device, session.Context, resource, ref session.GpuOwnedTexture, session.Width, session.Height)
                             : CopyResourceToGpuOwnedTexture(session, resource);

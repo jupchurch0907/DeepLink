@@ -31,6 +31,9 @@ public sealed class IpcRequest
     [JsonPropertyName("command")]
     public string Command { get; set; } = string.Empty;
 
+    [JsonPropertyName("timeoutMs")]
+    public int? TimeoutMs { get; set; }
+
     [JsonPropertyName("args")]
     public JsonElement? Args { get; set; }
 }
@@ -174,6 +177,9 @@ public sealed class UiElementInfo
     public long WindowHandle { get; set; }
 
     [JsonIgnore]
+    public string? RuntimeId { get; set; }
+
+    [JsonIgnore]
     public long CaptureSessionId { get; set; }
 
     [JsonIgnore]
@@ -291,6 +297,22 @@ public sealed class WindowInfoDto
     public int ZOrder { get; set; }
 }
 
+public enum OcrCompleteness
+{
+    Complete,
+    Partial,
+    Failed,
+    Unavailable
+}
+
+public sealed record OcrRecognitionResult(
+    List<OcrLineInfo> Lines,
+    OcrCompleteness Completeness,
+    string? FailureReason = null)
+{
+    public bool IsComplete => Completeness == OcrCompleteness.Complete;
+}
+
 public sealed class ScreenCaptureResult
 {
     public MonitorInfoDto Monitor { get; set; } = new();
@@ -313,6 +335,7 @@ public sealed class ScreenCaptureResult
     public long UiaMs { get; set; }
     public long OcrMs { get; set; }
     public bool OcrRan { get; set; }
+    public OcrCompleteness OcrCompleteness { get; set; } = OcrCompleteness.Unavailable;
     public int? LastClickImageX { get; set; }
     public int? LastClickImageY { get; set; }
     public string? ElevatedForegroundWarning { get; set; }

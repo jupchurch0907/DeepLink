@@ -1,7 +1,7 @@
 <Window x:Class="GeminiDesktop.Overlay.ControlPanelWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="DeepLink — Control Panel"
+        Title="DeepLink - Control Panel"
         Width="720"
         Height="690"
         MinWidth="620"
@@ -415,7 +415,7 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel Orientation="Vertical">
-                <TextBlock Text="✦ DeepLink v1.7.1"
+                <TextBlock Text="✦ DeepLink v1.7.3"
                            FontSize="20"
                            FontWeight="Bold"
                            Foreground="#F8FAFC" />
@@ -590,7 +590,7 @@
             </Border>
         </Grid>
 
-        <!-- 4. Default Display (Fallback) — Secondary Compact Bar -->
+        <!-- 4. Default Display (Fallback): Secondary Compact Bar -->
         <Border Grid.Row="3" Style="{StaticResource CardBorder}" Padding="14,10" Margin="0,0,0,10">
             <Grid>
                 <Grid.ColumnDefinitions>

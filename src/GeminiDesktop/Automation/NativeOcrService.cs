@@ -115,10 +115,10 @@ public sealed class NativeOcrService
 
     /// <summary>
     /// Runs native Windows OCR directly over a pre-copied SoftwareBitmap (takes ownership & disposes it)
-    /// and maps every recognized line and word accurately into BOTH physical screen coordinates
-    /// (via ocrToPhysX/Y) and screenshot image coordinates (via imageScaleX/Y).
+    /// and returns explicit OcrCompleteness status so failed or partial recognition can never masquerade
+    /// as verified absence of text.
     /// </summary>
-    public async Task<List<OcrLineInfo>> RecognizeAsync(
+    public async Task<OcrRecognitionResult> RecognizeWithStatusAsync(
         SoftwareBitmap? softwareBmp,
         MonitorInfoDto monitor,
         int cropOffsetMonitorX,
@@ -130,10 +130,15 @@ public sealed class NativeOcrService
         CancellationToken ct = default)
     {
         var lines = new List<OcrLineInfo>();
-        if (_engine == null || softwareBmp == null)
+        if (_engine == null)
         {
             softwareBmp?.Dispose();
-            return lines;
+            return new OcrRecognitionResult(lines, OcrCompleteness.Unavailable, "Windows Native OCR engine is unavailable.");
+        }
+
+        if (softwareBmp == null)
+        {
+            return new OcrRecognitionResult(lines, OcrCompleteness.Failed, "Could not prepare SoftwareBitmap for OCR.");
         }
 
         using (softwareBmp)
@@ -143,8 +148,11 @@ public sealed class NativeOcrService
             try
             {
                 var ocrResult = await _engine.RecognizeAsync(softwareBmp).AsTask(ct);
-                if (ocrResult == null || ocrResult.Lines.Count == 0)
-                    return lines;
+                if (ocrResult == null)
+                    return new OcrRecognitionResult(lines, OcrCompleteness.Failed, "Windows Native OCR returned null result.");
+
+                if (ocrResult.Lines.Count == 0)
+                    return new OcrRecognitionResult(lines, OcrCompleteness.Complete);
 
                 int clipLeft = monitor.X + cropOffsetMonitorX;
                 int clipTop = monitor.Y + cropOffsetMonitorY;
@@ -222,21 +230,22 @@ public sealed class NativeOcrService
                     lines[i].LineIndex = i;
                     foreach (var w in lines[i].Words) w.LineIndex = i;
                 }
+
+                return new OcrRecognitionResult(lines, OcrCompleteness.Complete);
             }
             catch (OperationCanceledException)
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
-                // Graceful degradation if WinRT OCR throws on exotic image sizes
+                // Return explicit Failed status instead of masquerading as complete empty OCR!
+                return new OcrRecognitionResult(lines, OcrCompleteness.Failed, ex.Message);
             }
         }
-
-        return lines;
     }
 
-    public Task<List<OcrLineInfo>> RecognizeAsync(
+    public Task<OcrRecognitionResult> RecognizeWithStatusAsync(
         Bitmap bmp,
         MonitorInfoDto monitor,
         int cropOffsetMonitorX,
@@ -247,8 +256,44 @@ public sealed class NativeOcrService
         double imageScaleY,
         CancellationToken ct = default)
     {
-        var soft = _engine != null ? CreateSoftwareBitmap(bmp) : null;
-        return RecognizeAsync(soft, monitor, cropOffsetMonitorX, cropOffsetMonitorY, ocrToPhysX, ocrToPhysY, imageScaleX, imageScaleY, ct);
+        if (_engine == null)
+            return Task.FromResult(new OcrRecognitionResult(new List<OcrLineInfo>(), OcrCompleteness.Unavailable, "Windows Native OCR engine is unavailable."));
+        var soft = CreateSoftwareBitmap(bmp);
+        return RecognizeWithStatusAsync(soft, monitor, cropOffsetMonitorX, cropOffsetMonitorY, ocrToPhysX, ocrToPhysY, imageScaleX, imageScaleY, ct);
+    }
+
+    public async Task<List<OcrLineInfo>> RecognizeAsync(
+        SoftwareBitmap? softwareBmp,
+        MonitorInfoDto monitor,
+        int cropOffsetMonitorX,
+        int cropOffsetMonitorY,
+        double ocrToPhysX,
+        double ocrToPhysY,
+        double imageScaleX,
+        double imageScaleY,
+        CancellationToken ct = default)
+    {
+        var res = await RecognizeWithStatusAsync(
+            softwareBmp, monitor, cropOffsetMonitorX, cropOffsetMonitorY,
+            ocrToPhysX, ocrToPhysY, imageScaleX, imageScaleY, ct);
+        return res.Lines;
+    }
+
+    public async Task<List<OcrLineInfo>> RecognizeAsync(
+        Bitmap bmp,
+        MonitorInfoDto monitor,
+        int cropOffsetMonitorX,
+        int cropOffsetMonitorY,
+        double ocrToPhysX,
+        double ocrToPhysY,
+        double imageScaleX,
+        double imageScaleY,
+        CancellationToken ct = default)
+    {
+        var res = await RecognizeWithStatusAsync(
+            bmp, monitor, cropOffsetMonitorX, cropOffsetMonitorY,
+            ocrToPhysX, ocrToPhysY, imageScaleX, imageScaleY, ct);
+        return res.Lines;
     }
 
     /// <summary>
@@ -522,7 +567,7 @@ public sealed class NativeOcrService
     }
 
     private static string TrimPunctuation(string s) =>
-        s.Trim(' ', '.', ',', ':', ';', '!', '?', '(', ')', '[', ']', '"', '\'', '…', '-', '–', '—', '•', '·');
+        s.Trim(' ', '.', ',', ':', ';', '!', '?', '(', ')', '[', ']', '"', '\'', '…', '-', '–', '\u2014', '•', '·');
 
     private static string StripPunctuationAndSpaces(string s)
     {

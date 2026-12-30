@@ -282,16 +282,28 @@ public sealed class InputEngine : IDisposable
             {
                 ThrowIfStopped(ct);
                 SendMouseFlags(downFlag);
+                bool completedNormally = false;
                 try
                 {
                     await DelayInternalAsync(holdMs, ct);
+                    completedNormally = true;
                 }
                 finally
                 {
-                    SendMouseFlags(upFlag, isCleanupRelease: true);
+                    if (!completedNormally)
+                    {
+                        try { SendMouseFlags(upFlag, isCleanupRelease: true); } catch { }
+                    }
                 }
+                SendMouseFlags(upFlag, isCleanupRelease: false);
                 if (i + 1 < count)
                     await DelayInternalAsync(betweenClicksMs, ct);
+            }
+
+            // Explicitly release modifiers on normal completion so rejected key-ups fail honestly instead of being swallowed
+            for (int m = modVks.Count - 1; m >= 0; m--)
+            {
+                SendKey(modVks[m], keyUp: true, isCleanupRelease: false);
             }
         }
         finally
@@ -322,10 +334,12 @@ public sealed class InputEngine : IDisposable
             await MoveCursorAsync(toX, toY, ct, dragMs);
             await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 14 : 24, ct);
         }
-        finally
+        catch
         {
-            SendMouseFlags(upFlag, isCleanupRelease: true);
+            try { SendMouseFlags(upFlag, isCleanupRelease: true); } catch { }
+            throw;
         }
+        SendMouseFlags(upFlag, isCleanupRelease: false);
     }
 
     public async Task ScrollAsync(int? screenX, int? screenY, int deltaY, int deltaX, CancellationToken ct)
@@ -405,7 +419,7 @@ public sealed class InputEngine : IDisposable
                 ThrowIfStopped(ct);
                 ushort vk = ch == '\n' ? (ushort)0x0D : (ushort)0x09;
                 SendKey(vk, keyUp: false);
-                SendKey(vk, keyUp: true, isCleanupRelease: true);
+                SendKey(vk, keyUp: true, isCleanupRelease: false);
                 await PreciseDelayAsync(chunkDelayMs, ct);
                 continue;
             }
@@ -460,9 +474,15 @@ public sealed class InputEngine : IDisposable
                 ThrowIfStopped(ct);
                 SendKey(vk, keyUp: false);
                 if (vks.Count > 1)
-                    await PreciseDelayAsync(keyDelay, ct);
+                    await DelayInternalAsync(keyDelay, ct);
             }
-            await PreciseDelayAsync(holdDelay, ct);
+            await DelayInternalAsync(holdDelay, ct);
+
+            // Release keys explicitly in reverse order on normal path so rejected key-up events fail honestly!
+            for (int i = vks.Count - 1; i >= 0; i--)
+            {
+                SendKey(vks[i], keyUp: true, isCleanupRelease: false);
+            }
         }
         finally
         {
@@ -473,6 +493,7 @@ public sealed class InputEngine : IDisposable
     /// <summary>
     /// Releases ONLY keys and mouse buttons currently held down by DeepLink itself,
     /// never releasing keys or buttons physically held by the user.
+    /// Any key/button whose release SendInput fails remains tracked so subsequent cleanup calls retry it!
     /// </summary>
     public void ReleaseAllStuckInputs()
     {
@@ -482,8 +503,6 @@ public sealed class InputEngine : IDisposable
         {
             heldButtons = _hostHeldMouseUpFlags.ToArray();
             heldKeys = _hostHeldKeys.Reverse().ToArray();
-            _hostHeldMouseUpFlags.Clear();
-            _hostHeldKeys.Clear();
         }
 
         foreach (uint upFlag in heldButtons)
@@ -576,6 +595,26 @@ public sealed class InputEngine : IDisposable
 
         sequenceNumber = seq;
         return ok;
+    }
+
+    public static bool IsClipboardOwned(string expectedOwnedText, uint expectedSequenceNumber)
+    {
+        return RunOnSta(() =>
+        {
+            try
+            {
+                uint curSeq = Win32.GetClipboardSequenceNumber();
+                if (expectedSequenceNumber != 0 && curSeq != expectedSequenceNumber)
+                    return false;
+
+                string curText = WinForms.Clipboard.ContainsText() ? WinForms.Clipboard.GetText() : string.Empty;
+                return string.Equals(curText, expectedOwnedText, StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
+        }, false);
     }
 
     public static bool TryRestoreClipboardIfOwned(ClipboardSnapshot prior, string expectedOwnedText, uint expectedSequenceNumber)
@@ -756,16 +795,16 @@ public sealed class InputEngine : IDisposable
             _ => null
         };
 
-        if (!downMapsToUp.HasValue)
-        {
-            lock (_heldLock) _hostHeldMouseUpFlags.Remove(flags);
-        }
-
         DispatchInputs(inputs, $"MouseFlag(0x{flags:X})", isCleanupRelease);
 
         if (downMapsToUp.HasValue)
         {
             lock (_heldLock) _hostHeldMouseUpFlags.Add(downMapsToUp.Value);
+        }
+        else
+        {
+            // Only clear tracked mouse button AFTER release SendInput actually succeeds!
+            lock (_heldLock) _hostHeldMouseUpFlags.Remove(flags);
         }
     }
 
@@ -807,14 +846,14 @@ public sealed class InputEngine : IDisposable
             }
         };
 
-        if (keyUp)
-        {
-            lock (_heldLock) _hostHeldKeys.Remove(vk);
-        }
-
         DispatchInputs(inputs, keyUp ? $"KeyUp(0x{vk:X2})" : $"KeyDown(0x{vk:X2})", isCleanupRelease);
 
-        if (!keyUp)
+        if (keyUp)
+        {
+            // Only remove key from _hostHeldKeys AFTER key-up SendInput actually succeeds so failed releases are retried!
+            lock (_heldLock) _hostHeldKeys.Remove(vk);
+        }
+        else
         {
             lock (_heldLock) _hostHeldKeys.Add(vk);
         }

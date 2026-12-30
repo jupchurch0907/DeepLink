@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
@@ -6,13 +7,245 @@ using GeminiDesktop.Native;
 
 namespace GeminiDesktop.Automation;
 
+/// <summary>
+/// Injectable WinEvent hook API so unit tests can verify same-thread registration/removal
+/// and zero leaked subscriptions without installing live OS hooks.
+/// </summary>
+public interface IWinEventHookApi
+{
+    IntPtr SetHook(uint eventMin, uint eventMax, Win32.WinEventDelegate callback, uint processId, uint flags);
+    bool Unhook(IntPtr hookHandle);
+}
+
+internal sealed class LiveWinEventHookApi : IWinEventHookApi
+{
+    public static readonly LiveWinEventHookApi Instance = new();
+
+    public IntPtr SetHook(uint eventMin, uint eventMax, Win32.WinEventDelegate callback, uint processId, uint flags) =>
+        Win32.SetWinEventHook(eventMin, eventMax, IntPtr.Zero, callback, processId, 0, flags);
+
+    public bool Unhook(IntPtr hookHandle) => Win32.UnhookWinEvent(hookHandle);
+}
+
+/// <summary>
+/// Dedicated lightweight Win32 message-loop thread for WINEVENT_OUTOFCONTEXT hooks.
+/// Guarantees every SetWinEventHook and matching UnhookWinEvent executes on the exact same
+/// message-pumping thread and cleans up every active handle deterministically on exit.
+/// </summary>
+public sealed class WinEventHookMessageLoop : IDisposable
+{
+    private const uint WM_APP_RUN_WORK = Win32.WM_APP + 17;
+
+    private readonly IWinEventHookApi _api;
+    private readonly object _startLock = new();
+    private readonly ConcurrentQueue<Action> _workQueue = new();
+    private readonly HashSet<IntPtr> _trackedHandles = new();
+    private Thread? _thread;
+    private uint _nativeThreadId;
+    private int _managedThreadId;
+    private ManualResetEventSlim? _ready;
+    private bool _disposed;
+    private int _activeSubscriptions;
+
+    public int ActiveSubscriptionCount => Volatile.Read(ref _activeSubscriptions);
+    public int LoopManagedThreadId => Volatile.Read(ref _managedThreadId);
+
+    public WinEventHookMessageLoop(IWinEventHookApi? api = null)
+    {
+        _api = api ?? LiveWinEventHookApi.Instance;
+    }
+
+    private bool EnsureStarted()
+    {
+        if (_disposed) return false;
+        if (_thread != null && _nativeThreadId != 0) return true;
+
+        lock (_startLock)
+        {
+            if (_disposed) return false;
+            if (_thread != null && _nativeThreadId != 0) return true;
+
+            _ready = new ManualResetEventSlim(false);
+            _thread = new Thread(RunMessageLoop)
+            {
+                IsBackground = true,
+                Name = "DeepLink.WinEventHookLoop"
+            };
+            _thread.Start();
+            _ready.Wait(500);
+            return _nativeThreadId != 0;
+        }
+    }
+
+    private void RunMessageLoop()
+    {
+        _nativeThreadId = Win32.GetCurrentThreadId();
+        _managedThreadId = Environment.CurrentManagedThreadId;
+
+        // Force creation of the Win32 message queue before signaling ready
+        Win32.PeekMessage(out _, IntPtr.Zero, 0, 0, Win32.PM_NOREMOVE);
+        _ready?.Set();
+
+        try
+        {
+            while (Win32.GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                if (msg.message == WM_APP_RUN_WORK)
+                {
+                    DrainWorkQueue();
+                }
+                else
+                {
+                    Win32.TranslateMessage(ref msg);
+                    Win32.DispatchMessage(ref msg);
+                }
+            }
+        }
+        finally
+        {
+            DrainWorkQueue();
+            foreach (var h in _trackedHandles.ToArray())
+            {
+                try { _api.Unhook(h); } catch { }
+            }
+            _trackedHandles.Clear();
+            Volatile.Write(ref _activeSubscriptions, 0);
+            _nativeThreadId = 0;
+        }
+    }
+
+    private void DrainWorkQueue()
+    {
+        while (_workQueue.TryDequeue(out var act))
+        {
+            try { act(); } catch { }
+        }
+    }
+
+    private bool InvokeOnLoopThread(Action action, int timeoutMs = 250)
+    {
+        if (_disposed && _nativeThreadId == 0)
+            return false;
+
+        if (Environment.CurrentManagedThreadId == _managedThreadId && _managedThreadId != 0)
+        {
+            action();
+            return true;
+        }
+
+        if (!EnsureStarted())
+            return false;
+
+        using var done = new ManualResetEventSlim(false);
+        _workQueue.Enqueue(() =>
+        {
+            try { action(); }
+            finally { done.Set(); }
+        });
+
+        uint tid = _nativeThreadId;
+        if (tid == 0)
+            return false;
+
+        Win32.PostThreadMessage(tid, WM_APP_RUN_WORK, UIntPtr.Zero, IntPtr.Zero);
+        return done.Wait(timeoutMs);
+    }
+
+    public CoalescedChangeSubscription Subscribe(uint targetPid, long? windowHandle = null)
+    {
+        CoalescedChangeSubscription? sub = null;
+        IntPtr hookObj = IntPtr.Zero;
+        IntPtr hookFg = IntPtr.Zero;
+        bool registered = false;
+
+        Win32.WinEventDelegate callback = (_, _, _, _, _, _, _) =>
+        {
+            sub?.SignalFromCallback();
+        };
+
+        GCHandle pin = GCHandle.Alloc(callback);
+        sub = new CoalescedChangeSubscription(() =>
+        {
+            bool unhookedOnLoop = InvokeOnLoopThread(() =>
+            {
+                if (hookObj != IntPtr.Zero)
+                {
+                    try { _api.Unhook(hookObj); } catch { }
+                    _trackedHandles.Remove(hookObj);
+                    hookObj = IntPtr.Zero;
+                }
+                if (hookFg != IntPtr.Zero)
+                {
+                    try { _api.Unhook(hookFg); } catch { }
+                    _trackedHandles.Remove(hookFg);
+                    hookFg = IntPtr.Zero;
+                }
+                if (registered)
+                {
+                    registered = false;
+                    Interlocked.Decrement(ref _activeSubscriptions);
+                }
+            });
+
+            if (!unhookedOnLoop && registered)
+            {
+                registered = false;
+                Interlocked.Decrement(ref _activeSubscriptions);
+            }
+
+            if (pin.IsAllocated)
+                pin.Free();
+        });
+
+        InvokeOnLoopThread(() =>
+        {
+            try
+            {
+                uint flags = Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS;
+                hookObj = _api.SetHook(Win32.EVENT_OBJECT_SHOW, Win32.EVENT_OBJECT_VALUECHANGE, callback, targetPid, flags);
+                hookFg = _api.SetHook(Win32.EVENT_SYSTEM_FOREGROUND, Win32.EVENT_SYSTEM_FOREGROUND, callback, 0, flags);
+                if (hookObj != IntPtr.Zero) _trackedHandles.Add(hookObj);
+                if (hookFg != IntPtr.Zero) _trackedHandles.Add(hookFg);
+                if (hookObj != IntPtr.Zero || hookFg != IntPtr.Zero)
+                {
+                    registered = true;
+                    Interlocked.Increment(ref _activeSubscriptions);
+                }
+            }
+            catch
+            {
+                // Bounded polling fallback operates cleanly if hook registration is restricted
+            }
+        });
+
+        return sub;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        uint tid = _nativeThreadId;
+        if (tid != 0)
+        {
+            Win32.PostThreadMessage(tid, Win32.WM_QUIT, UIntPtr.Zero, IntPtr.Zero);
+        }
+
+        try { _thread?.Join(300); } catch { }
+        try { _ready?.Dispose(); } catch { }
+    }
+}
+
 public sealed class UiAutomationService : IDisposable
 {
     private readonly MonitorManager _monitors;
     private readonly NativeUia3Client _uia3 = new();
+    private readonly WinEventHookMessageLoop _hookLoop = new();
     private static readonly int CurrentPid = Environment.ProcessId;
 
     public string BackendName => _uia3.IsAvailable ? "UIA3" : "UIA2";
+    public int ActiveWinEventSubscriptionCount => _hookLoop.ActiveSubscriptionCount;
 
     private static readonly HashSet<ControlType> InteractiveTypes = new()
     {
@@ -65,7 +298,8 @@ public sealed class UiAutomationService : IDisposable
 
     /// <summary>
     /// Subscribes to out-of-context UIA/WinEvent state, value, name, focus, and foreground changes
-    /// with a short lock-free coalescing callback that unhooks deterministically on Dispose().
+    /// on a dedicated Win32 message-loop thread so registration, callbacks, and removal always run
+    /// on the same message-loop thread and unhook deterministically on every exit.
     /// </summary>
     public CoalescedChangeSubscription SubscribeUiaChanges(MonitorInfoDto monitor, long? windowHandle = null)
     {
@@ -75,49 +309,7 @@ public sealed class UiAutomationService : IDisposable
             Win32.GetWindowThreadProcessId(new IntPtr(windowHandle.Value), out targetPid);
         }
 
-        CoalescedChangeSubscription? sub = null;
-        IntPtr hookObj = IntPtr.Zero;
-        IntPtr hookFg = IntPtr.Zero;
-
-        Win32.WinEventDelegate callback = (_, _, hwnd, _, _, _, _) =>
-        {
-            if (windowHandle.HasValue && windowHandle.Value != 0 && hwnd != IntPtr.Zero && hwnd.ToInt64() != windowHandle.Value)
-            {
-                // Still wake on child HWNDs or new dialog popups in the target process
-            }
-            sub?.SignalFromCallback();
-        };
-
-        // Pin delegate lifetime inside the unsubscribe closure so GC never collects it while hooked
-        GCHandle pin = GCHandle.Alloc(callback);
-        sub = new CoalescedChangeSubscription(() =>
-        {
-            if (hookObj != IntPtr.Zero)
-            {
-                try { Win32.UnhookWinEvent(hookObj); } catch { }
-                hookObj = IntPtr.Zero;
-            }
-            if (hookFg != IntPtr.Zero)
-            {
-                try { Win32.UnhookWinEvent(hookFg); } catch { }
-                hookFg = IntPtr.Zero;
-            }
-            if (pin.IsAllocated)
-                pin.Free();
-        });
-
-        try
-        {
-            uint flags = Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS;
-            hookObj = Win32.SetWinEventHook(Win32.EVENT_OBJECT_SHOW, Win32.EVENT_OBJECT_VALUECHANGE, IntPtr.Zero, callback, targetPid, 0, flags);
-            hookFg = Win32.SetWinEventHook(Win32.EVENT_SYSTEM_FOREGROUND, Win32.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, callback, 0, 0, flags);
-        }
-        catch
-        {
-            // Bounded polling fallback still operates cleanly if hook registration is restricted
-        }
-
-        return sub;
+        return _hookLoop.Subscribe(targetPid, windowHandle);
     }
 
     public List<WindowInfoDto> ListWindows(int? filterMonitorIndex = null)
@@ -521,6 +713,7 @@ public sealed class UiAutomationService : IDisposable
                 AutomationElementMode = AutomationElementMode.Full,
                 TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
             };
+            req.Add(AutomationElement.RuntimeIdProperty);
             req.Add(AutomationElement.IsOffscreenProperty);
             req.Add(AutomationElement.IsEnabledProperty);
             req.Add(AutomationElement.BoundingRectangleProperty);
@@ -599,10 +792,12 @@ public sealed class UiAutomationService : IDisposable
                                     int imgY = (int)Math.Round((ctTop - clipTop) / scaleY);
                                     int imgW = Math.Max(1, (int)Math.Round(w / scaleX));
                                     int imgH = Math.Max(1, (int)Math.Round(h / scaleY));
+                                    string? rtId = TryGetCachedRuntimeId(child);
                                     output.Add(new UiElementInfo
                                     {
                                         Id = nextId++,
                                         WindowHandle = hwnd.ToInt64(),
+                                        RuntimeId = rtId,
                                         ControlType = CleanControlTypeName(ct),
                                         Name = name.Length > 80 ? name[..80] + "…" : name,
                                         Value = val != null && val.Length > 80 ? val[..80] + "…" : val,
@@ -636,6 +831,17 @@ public sealed class UiAutomationService : IDisposable
         catch { }
     }
 
+    private static string? TryGetCachedRuntimeId(AutomationElement node)
+    {
+        try
+        {
+            if (node.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, true) is int[] ids && ids.Length > 0)
+                return string.Join(".", ids);
+        }
+        catch { }
+        return null;
+    }
+
     private static string? TryGetCachedValue(AutomationElement node, bool isPassword)
     {
         if (isPassword) return "[password]";
@@ -660,6 +866,7 @@ public sealed class UiAutomationService : IDisposable
 
     public void Dispose()
     {
+        _hookLoop.Dispose();
         _uia3.Dispose();
     }
 }

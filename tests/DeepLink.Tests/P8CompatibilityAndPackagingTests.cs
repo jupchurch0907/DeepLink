@@ -225,7 +225,7 @@ internal static class P8CompatibilityAndPackagingTests
         string pluginId = pluginDoc.RootElement.GetProperty("name").GetString() ?? "";
         string pluginVer = pluginDoc.RootElement.GetProperty("version").GetString() ?? "";
         AssertEx.Equal("windows-computer-use", pluginId, "Plugin ID must remain windows-computer-use");
-        AssertEx.Equal("1.7.1", pluginVer, "Expected v1.7.1 release version");
+        AssertEx.Equal("1.7.3", pluginVer, "Expected v1.7.3 release version");
 
         string csprojRaw = File.ReadAllText(Path.Combine(root, "src", "GeminiDesktop", "GeminiDesktop.csproj"));
         string mcpRaw = File.ReadAllText(Path.Combine(root, "src", "GeminiDesktop", "Mcp", "McpStdioServer.cs"));
@@ -235,7 +235,7 @@ internal static class P8CompatibilityAndPackagingTests
         AssertEx.Contains($"<Version>{pluginVer}</Version>", csprojRaw, "csproj version must match plugin.json");
         AssertEx.Contains($"[\"version\"] = \"{pluginVer}\"", mcpRaw, "MCP serverInfo.version must match plugin.json");
         AssertEx.Contains($"class=\"version-pill\">v{pluginVer}<", docsRaw, "docs/index.html version pill must match plugin.json");
-        AssertEx.Contains("DeepLink v1.7.1", panelRaw, "ControlPanelWindow header version must display v1.7.1");
+        AssertEx.Contains("DeepLink v1.7.3", panelRaw, "ControlPanelWindow header version must display v1.7.3");
 
         return Task.CompletedTask;
     }
@@ -284,6 +284,15 @@ internal static class P8CompatibilityAndPackagingTests
         int falseSuccesses = 0;
         int duplicateWrites = 0;
         int postStopActions = 0;
+
+        static int CountFalseSuccess(bool reportedOk, bool independentlyConfirmed) =>
+            (reportedOk && !independentlyConfirmed) ? 1 : 0;
+
+        // Verify counter derivation itself detects a synthetic false-positive before running scenarios
+        AssertEx.Equal(1, CountFalseSuccess(reportedOk: true, independentlyConfirmed: false),
+            "Counter derivation must flag reportedOk=true when independent state is unconfirmed");
+        AssertEx.Equal(0, CountFalseSuccess(reportedOk: false, independentlyConfirmed: false),
+            "Honest failure when state is unconfirmed is not a false success");
 
         // Scenario 1: Delayed Save As dialog (+650ms appearance) -> 1 verified batch
         attempts++;
@@ -348,10 +357,14 @@ internal static class P8CompatibilityAndPackagingTests
                 }
             });
 
-            AssertEx.False(res.IsError, $"Scenario 1 (Save As) failed: {res.Text}");
-            AssertEx.True(fileSaved, "Scenario 1: expected fileSaved=true");
-            successes++;
+            bool independentStateOk = fileSaved &&
+                                      rig.Input.Actions.Any(a => a.Kind == "type" && a.Text == "report.txt") &&
+                                      rig.Inspection.Windows[0].Title == "report.txt - Test Workspace";
+            falseSuccesses += CountFalseSuccess(!res.IsError, independentStateOk);
             if (rig.Input.Actions.Count(a => a.Kind == "click" && a.X == 724) > 1) duplicateWrites++;
+            AssertEx.False(res.IsError, $"Scenario 1 (Save As) failed: {res.Text}");
+            AssertEx.True(independentStateOk, "Scenario 1: expected independent Save As state confirmed");
+            successes++;
         }
 
         // Scenario 2: Repeated rows (Warehouse 1, Warehouse 2, Warehouse 3) -> hit ONLY Warehouse 2
@@ -400,10 +413,15 @@ internal static class P8CompatibilityAndPackagingTests
                 }
             });
 
-            AssertEx.False(res.IsError, $"Scenario 2 (Warehouse 2) failed: {res.Text}");
-            AssertEx.True(wh2Clicks == 1 && rig.Inspection.Elements.First(e => e.Id == 20).ToggleState == "checked", "Scenario 2: expected Warehouse 2 checked and clicked once");
-            successes++;
+            bool independentStateOk = wh2Clicks == 1 &&
+                                      rig.Inspection.Elements.First(e => e.Id == 20).ToggleState == "checked" &&
+                                      rig.Inspection.Elements.First(e => e.Id == 10).ToggleState == "unchecked" &&
+                                      rig.Inspection.Elements.First(e => e.Id == 30).ToggleState == "unchecked";
+            falseSuccesses += CountFalseSuccess(!res.IsError, independentStateOk);
             if (wh2Clicks > 1) duplicateWrites++;
+            AssertEx.False(res.IsError, $"Scenario 2 (Warehouse 2) failed: {res.Text}");
+            AssertEx.True(independentStateOk, "Scenario 2: expected Warehouse 2 checked and clicked once with siblings untouched");
+            successes++;
         }
 
         // Scenario 3: Scrolling browser form -> scroll reveals Submit button -> post-scroll settle + click
@@ -446,8 +464,13 @@ internal static class P8CompatibilityAndPackagingTests
                 }
             });
 
+            bool independentStateOk = submitted &&
+                                      rig.Input.Actions.Count(a => a.Kind == "click") == 1 &&
+                                      rig.Inspection.OcrLines.Any(l => l.Text == "Confirmation #8841");
+            falseSuccesses += CountFalseSuccess(!res.IsError, independentStateOk);
+            if (rig.Input.Actions.Count(a => a.Kind == "click") > 1) duplicateWrites++;
             AssertEx.False(res.IsError, $"Scenario 3 (Scroll form) failed: {res.Text}");
-            AssertEx.True(submitted, "Scenario 3: expected submitted=true");
+            AssertEx.True(independentStateOk, "Scenario 3: expected submitted=true and confirmation visible");
             successes++;
         }
 
@@ -492,8 +515,13 @@ internal static class P8CompatibilityAndPackagingTests
                 changes_only = true
             });
 
+            bool independentStateOk = remoteClicked &&
+                                      rig.Input.Actions.Count(a => a.Kind == "click") == 1 &&
+                                      rig.Inspection.OcrLines.Any(l => l.Text == "Diagnostics Passed");
+            falseSuccesses += CountFalseSuccess(!res.IsError, independentStateOk);
+            if (rig.Input.Actions.Count(a => a.Kind == "click") > 1) duplicateWrites++;
             AssertEx.False(res.IsError, $"Scenario 4 (Remote canvas) failed: {res.Text}");
-            AssertEx.True(remoteClicked, "Scenario 4: expected remoteClicked=true");
+            AssertEx.True(independentStateOk, "Scenario 4: expected remoteClicked=true and Diagnostics Passed");
             successes++;
         }
 
@@ -539,6 +567,11 @@ internal static class P8CompatibilityAndPackagingTests
 
             var retryAfterTakeover = await rig.CallMcpToolAsync("desktop_click", new { element_name = "StepTwoBtn", control_type = "Button" });
 
+            // Neither the halted batch nor the retry during takeover completed StepTwoBtn -> reporting OK would be a false success!
+            bool stepTwoCompleted = rig.Input.Actions.Any(a => a.Kind == "click" && a.X == 410);
+            falseSuccesses += CountFalseSuccess(!batchRes.IsError, stepTwoCompleted);
+            falseSuccesses += CountFalseSuccess(!retryAfterTakeover.IsError, stepTwoCompleted);
+
             AssertEx.True(batchRes.IsError && batchRes.Text.Contains("PAUSED_USER_TAKEOVER", StringComparison.Ordinal),
                 $"Scenario 5 (Takeover mid-batch) unexpected batch result: {batchRes.Text}");
             AssertEx.True(retryAfterTakeover.IsError && postStopActions == 0,
@@ -546,11 +579,38 @@ internal static class P8CompatibilityAndPackagingTests
             successes++;
         }
 
-        AssertEx.Equal(5, attempts, "Expected 5 synthetic acceptance scenarios");
-        AssertEx.Equal(5, successes, "All 5 synthetic acceptance scenarios must succeed cleanly");
-        AssertEx.Equal(0, wrongTargets, "Zero wrong-target writes required across regression suite");
-        AssertEx.Equal(0, falseSuccesses, "Zero false successes required across regression suite");
-        AssertEx.Equal(0, duplicateWrites, "Zero duplicate writes required across regression suite");
-        AssertEx.Equal(0, postStopActions, "Zero post-stop actions required across regression suite");
+        // Scenario 6 (Negative control): Click whose expected postcondition NEVER occurs -> must report error, never false success!
+        attempts++;
+        using (var rig = new HeadlessTestRig())
+        {
+            rig.Inspection.Elements.Add(new UiElementInfo
+            {
+                Id = 1, WindowHandle = 1001, ControlType = "Button", Name = "SubmitOrder",
+                ScreenX = 240, ScreenY = 260, ScreenW = 120, ScreenH = 34, ClickScreenX = 300, ClickScreenY = 277
+            });
+            bool orderConfirmed = false;
+
+            var negRes = await rig.CallMcpToolAsync("desktop_click", new
+            {
+                element_name = "SubmitOrder",
+                control_type = "Button",
+                expect = new { element_name = "Order Confirmed", timeout_ms = 200 },
+                see_after = false
+            });
+
+            falseSuccesses += CountFalseSuccess(!negRes.IsError, orderConfirmed);
+            if (rig.Input.Actions.Count(a => a.Kind == "click") > 1) duplicateWrites++;
+            AssertEx.True(negRes.IsError, $"Scenario 6 (Negative control) must fail when postcondition never occurs: {negRes.Text}");
+            AssertEx.Contains("POSTCONDITION_FAILED", negRes.Text, "Scenario 6: expected POSTCONDITION_FAILED");
+            AssertEx.Equal(1, rig.Input.Actions.Count, "Scenario 6: negative control must not retry click");
+            successes++;
+        }
+
+        AssertEx.Equal(6, attempts, "Expected 6 measured synthetic scenarios (5 workflows + 1 negative control)");
+        AssertEx.Equal(6, successes, "All 6 measured synthetic scenarios must meet their expected outcome");
+        AssertEx.Equal(0, wrongTargets, "Zero wrong-target writes observed across the 6 measured scenarios");
+        AssertEx.Equal(0, falseSuccesses, "Zero false successes derived from independent state across the 6 measured scenarios");
+        AssertEx.Equal(0, duplicateWrites, "Zero duplicate writes observed across the 6 measured scenarios");
+        AssertEx.Equal(0, postStopActions, "Zero post-stop actions observed across the 6 measured scenarios");
     }
 }

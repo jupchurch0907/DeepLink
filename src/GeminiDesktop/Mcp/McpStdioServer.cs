@@ -253,13 +253,13 @@ public static class McpStdioServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "deeplink",
-                ["version"] = "1.7.1"
+                ["version"] = "1.7.3"
             },
             ["instructions"] =
-                "DeepLink v1.7 controls the user's Windows desktop with GPU DXGI capture, native COM UIA3, native-resolution Windows OCR, glowing monitor frame, custom DeepLink cursor, physical mouse/typing takeover, and global ESC kill-switch. " +
-                "FASTEST VERIFIED WORKFLOW: (1) For a short, unambiguous sequence, execute directly in ONE verified desktop_run_actions batch (using ensure_checked, expect postconditions, include_image=false, and changes_only=true); reserve deeplink-operator for exploratory multi-turn visual workflows, and never spawn concurrent or recursive desktop operators. " +
-                "(2) If the user names an app/window, pass window_title or process_name directly to desktop_see_screen in 1 turn; otherwise pass all_monitors=true. " +
-                "(3) Act directly from inline UIA3 + OCR output (pass include_image=false and changes_only=true when pixels are unneeded). " +
+                "DeepLink v1.7.3 controls the user's Windows desktop with GPU DXGI capture, native COM UIA3, native-resolution Windows OCR, glowing monitor frame, custom DeepLink cursor, physical mouse/typing takeover, and global ESC kill-switch. " +
+                "FASTEST VERIFIED WORKFLOW: (1) For an authorized, known native control where target and intended result are already clear, skip a separate discovery screenshot and call desktop_run_actions once (e.g. ensure_checked with screenshot_after=true, include_image=false, changes_only=true, ocr=false). Batch only known steps, validate every step before the first write, keep verification local, and stop at decisions requiring user input; reserve deeplink-operator for exploratory multi-turn visual workflows, and never spawn concurrent or recursive desktop operators. " +
+                "(2) Use desktop_read_ui for fast zero-image UIA3 discovery when native controls are unknown. For an unknown visual canvas, use a scoped visual observation (desktop_see_screen with window_title/process_name, or all_monitors=true when unnamed) when permitted. " +
+                "(3) Act directly from concise MCP text (step, target, outcome, evidence; on failure: completed steps, failed step, observed state, safe next action), preserving warnings and omitting sensitive contents. " +
                 "(4) Stay strictly read-only when asked only to inspect/check, and call desktop_pause_for_user(reason) before credentials, PIN, MFA, ELEVATED WINDOW (UIPI) prompts, external sends, destructive changes, or network/remote-connectivity changes. " +
                 "STOP IMMEDIATELY without retrying on ABORTED_BY_ESC, LOCKED_AFTER_ESC, or PAUSED_USER_TAKEOVER. On OUTCOME_UNKNOWN, inspect screen state read-only before retrying any write. Respect READ_ONLY_OBSERVER_MODE."
         };
@@ -419,11 +419,11 @@ public static class McpStdioServer
                 })),
 
             Tool("desktop_read_ui",
-                "Ultra-fast (~15-60ms) zero-image UIA3 interactive element + window state scan on the framed monitor (does not affect pixel coordinate scaling from the last screenshot).",
+                "Ultra-fast (~15-60ms) zero-image UIA3 discovery scan of interactive elements and window states on the framed monitor. Use when native control names or states are unknown before batching (does not affect pixel coordinate scaling from the last screenshot).",
                 Schema(new JsonObject())),
 
             Tool("desktop_read_text",
-                "Fast (~40-80ms) zero-image offline Windows Native OCR scan returning every readable text line and its screen coordinates — ideal for reading logs, terminals, error dialogs, or RDP/browser text with 100% fidelity.",
+                "Fast (~40-80ms) zero-image offline Windows Native OCR scan returning every readable text line and its screen coordinates, ideal for reading logs, terminals, error dialogs, or RDP/browser text with 100% fidelity.",
                 Schema(new JsonObject())),
 
             Tool("desktop_wait_for",
@@ -559,7 +559,7 @@ public static class McpStdioServer
                 }, "keys")),
 
             Tool("desktop_run_actions",
-                "VERIFIED BATCH ENGINE: Pre-validates all steps before executing Step 1, resolves controls just in time, skips already-satisfied goals, verifies postconditions locally (reporting verified, skipped_already_satisfied, or executed_unverified), blocks on unexpected modals/credential/elevated prompts, and attaches a focused recovery crop on failure.",
+                "VERIFIED BATCH ENGINE: Pre-validates every step (and option conflicts) before the first write, resolves controls UIA-first just in time, skips already-satisfied goals, verifies postconditions locally (reporting step, target, outcome [verified|skipped_already_satisfied|executed_unverified], and evidence), blocks on unexpected modals/credential/elevated prompts, and on failure reports completed steps, failed step, observed state, safe next action, and (when images are allowed outside protected handoffs) one registered recovery crop. Skip a separate discovery screenshot when target and intended result are already clear (e.g. ensure_checked with screenshot_after=true, include_image=false, changes_only=true, ocr=false).",
                 Schema(new JsonObject
                 {
                     ["steps"] = new JsonObject
@@ -579,14 +579,14 @@ public static class McpStdioServer
                             "'wait' {ms}.",
                         ["items"] = new JsonObject { ["type"] = "object" }
                     },
-                    ["screenshot_after"] = Prop("boolean", "Capture and return settled UIA3 + OCR (+ optional image) after all steps finish (default true)."),
-                    ["include_image"] = Prop("boolean", "When screenshot_after is true, attach image (default true) or set false for fast ~70ms UIA3+OCR text-only summary."),
-                    ["changes_only"] = Prop("boolean", "Optional compact diff reply summarizing only window, UIA, and OCR changes relative to the pre-batch baseline (default false)."),
-                    ["wait_stable"] = Prop("boolean", "Use DXGI dirty-rect visual settle before trailing capture (default true)."),
+                    ["screenshot_after"] = Prop("boolean", "Return trailing UIA3 (+ optional OCR/image) summary after all steps finish (default true). Setting false still verifies every step locally."),
+                    ["include_image"] = Prop("boolean", "When screenshot_after is true, attach image (default true) or set false for fast text-only verification with zero image encoding/offload."),
+                    ["changes_only"] = Prop("boolean", "Optional compact diff reply summarizing window, scoped UIA control/state changes, duplicate-row transitions/removals, and optional OCR changes relative to the pre-batch baseline (default false)."),
+                    ["wait_stable"] = Prop("boolean", "Use DXGI dirty-rect visual settle before trailing capture (default true for images/visual batches; skipped automatically for UIA-only text-only batches unless explicitly set true)."),
                     ["wait_stable_ms"] = Prop("integer", "Max ms to wait for visual stability."),
                     ["grid"] = Prop("boolean", "Optional grid override for the trailing screenshot."),
-                    ["annotate"] = Prop("boolean", "Optional SoM badge override for the trailing screenshot."),
-                    ["ocr"] = Prop("boolean", "Optional OCR override for the trailing capture."),
+                    ["annotate"] = Prop("boolean", "Optional SoM badge override for the trailing screenshot (built from the same single final observation as IDs and summary)."),
+                    ["ocr"] = Prop("boolean", "Optional OCR override for the batch (default auto; set false to suppress optional OCR throughout the batch; conflicts with required OCR text/text_absent conditions are rejected before Step 1)."),
                     ["full_resolution"] = Prop("boolean", "Optional full_resolution override for the trailing screenshot.")
                 }, "steps")),
 
@@ -847,6 +847,7 @@ public sealed class NamedPipeIpcClientTransport : IIpcClientTransport
         req.ProtocolVersion = IpcProtocol.CurrentSafetyProtocolVersion;
         req.ClientId = string.IsNullOrWhiteSpace(req.ClientId) ? ClientId : req.ClientId;
         req.RequestId = string.IsNullOrWhiteSpace(req.RequestId) ? Guid.NewGuid().ToString("N") : req.RequestId;
+        req.TimeoutMs ??= Math.Max(50, _responseTimeoutMs);
 
         bool isMutating = SessionController.IsMutatingCommand(req.Command, req.Args);
 
@@ -862,6 +863,7 @@ public sealed class NamedPipeIpcClientTransport : IIpcClientTransport
             string payload = JsonSerializer.Serialize(req, JsonOpts);
 
             // Phase 2: Write payload AT MOST ONCE. Never replay after write begins!
+            bool readTimedOut = false;
             try
             {
                 await _wire!.WriteLineAsync(payload, ct);
@@ -890,20 +892,36 @@ public sealed class NamedPipeIpcClientTransport : IIpcClientTransport
                 _ = Task.Run(() => CancelRequestAsync(req.RequestId!, CancellationToken.None));
                 throw;
             }
+            catch (OperationCanceledException)
+            {
+                readTimedOut = true;
+            }
             catch
             {
                 // Fall through to post-write non-replay recovery below
             }
 
             // Post-write failure: reply was lost, timed out, or malformed after payload may have been delivered.
+            // Immediately close pipe AND cancel any still-in-flight host execution so later steps never start after expiry!
             ClosePipe();
+            try
+            {
+                using var cancelCts = new CancellationTokenSource(250);
+                await CancelRequestAsync(req.RequestId!, cancelCts.Token);
+            }
+            catch
+            {
+                // Best-effort cancellation (host also enforces req.TimeoutMs deadline + pipe EOF detection)
+            }
 
             if (!isMutating)
             {
                 return new IpcResponse
                 {
                     Ok = false,
-                    Error = $"IPC_REPLY_LOST: Host reply for read-only command '{req.Command}' was lost or malformed."
+                    Error = readTimedOut
+                        ? $"IPC_TIMEOUT: Read-only command '{req.Command}' timed out after {_responseTimeoutMs}ms and was cancelled."
+                        : $"IPC_REPLY_LOST: Host reply for read-only command '{req.Command}' was lost or malformed."
                 };
             }
 
@@ -914,7 +932,7 @@ public sealed class NamedPipeIpcClientTransport : IIpcClientTransport
             return new IpcResponse
             {
                 Ok = false,
-                Error = $"OUTCOME_UNKNOWN: Dispatched '{req.Command}' (requestId={req.RequestId}), but the host reply was lost, timed out, or malformed and completion could not be verified without risking duplicate execution. Inspect the screen before retrying."
+                Error = $"OUTCOME_UNKNOWN: Dispatched '{req.Command}' (requestId={req.RequestId}), but the host reply was lost, timed out, or malformed and completion could not be verified without risking duplicate execution. In-flight work was cancelled; inspect the screen before retrying."
             };
         }
         finally

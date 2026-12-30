@@ -27,7 +27,7 @@ public sealed class MonitorManager : IDisplayProvider
             {
                 Index = idx,
                 DeviceName = s.DeviceName,
-                Label = $"Monitor {idx} ({posLabel}{primarySuffix}) — {s.Bounds.Width}×{s.Bounds.Height}",
+                Label = $"Monitor {idx} ({posLabel}{primarySuffix}) - {s.Bounds.Width}×{s.Bounds.Height}",
                 IsPrimary = s.Primary,
                 IsSelected = idx == selectedMonitorIndex,
                 X = s.Bounds.X,

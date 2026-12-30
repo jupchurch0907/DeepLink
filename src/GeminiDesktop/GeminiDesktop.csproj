@@ -14,7 +14,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>GeminiDesktop</AssemblyName>
     <RootNamespace>GeminiDesktop</RootNamespace>
-    <Version>1.7.1</Version>
+    <Version>1.7.3</Version>
     <Authors>jupchurch0907</Authors>
     <Description>DeepLink: High-Speed Visual Windows Computer-Use Host and MCP Server for Google Antigravity</Description>
     <RepositoryUrl>https://github.com/jupchurch0907/DeepLink</RepositoryUrl>

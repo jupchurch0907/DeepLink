@@ -113,7 +113,7 @@ jobs:
               $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
               if (-not ($entries -contains "plugin.json")) { throw "ZIP missing plugin.json" }
               if (-not ($entries -contains "bin/GeminiDesktop.exe")) { throw "ZIP missing bin/GeminiDesktop.exe" }
-              $forbidden = @($entries | Where-Object { $_ -match '(^|/)tests(/|$)' -or $_ -match 'ANTIGRAVITY_IMPLEMENTATION\.md' -or $_ -match 'DeepLink\.Tests' })
+              $forbidden = @($entries | Where-Object { $_ -match '(^|/)tests(/|$)' -or $_ -match 'ANTIGRAVITY_IMPLEMENTATION\.md' -or $_ -match 'ANTIGRAVITY_LOCAL_EXECUTION\.md' -or $_ -match 'DeepLink\.Tests' })
               if ($forbidden.Count -gt 0) {
                 throw "Forbidden dev/test files leaked into release ZIP: $($forbidden -join ', ')"
               }
@@ -160,6 +160,7 @@ jobs:
               '& $InstallerPath -InstallDir $installDir -NoShortcut',
               'if (-not $global:MockStopCalled) { throw "Expected mocked host check to be invoked" }',
               'if (Test-Path -LiteralPath (Join-Path $installDir "ANTIGRAVITY_IMPLEMENTATION.md")) { throw "Implementation guide leaked into install dir" }',
+              'if (Test-Path -LiteralPath (Join-Path $installDir "ANTIGRAVITY_LOCAL_EXECUTION.md")) { throw "Local execution guide leaked into install dir" }',
               'if (Test-Path -LiteralPath (Join-Path $installDir "tests")) { throw "Tests leaked into install dir" }',
               '$cfgPath = Join-Path $installDir "mcp_config.json"',
               'if (-not (Test-Path -LiteralPath $cfgPath)) { throw "mcp_config.json was not generated" }',

@@ -52,8 +52,8 @@ public interface IDesktopInspectionProvider : IDisposable
     bool TryDirectInvoke(int screenX, int screenY, out string patternUsed);
     bool TryDirectSetValue(int screenX, int screenY, string value);
     ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1);
-    Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560);
-    Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi)> CaptureOcrRegionOrFullAsync(
+    Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, OcrCompleteness Completeness)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560);
+    Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi, OcrCompleteness Completeness)> CaptureOcrRegionOrFullAsync(
         MonitorInfoDto monitor,
         Win32.RECT? preferredMonitorRelRoi,
         Func<IReadOnlyList<OcrLineInfo>, bool>? acceptRoiPredicate,
@@ -153,10 +153,10 @@ public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
     public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1) =>
         _capture.CaptureUiOnly(monitor, targetWidth, profile, startingElementId);
 
-    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560) =>
+    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, OcrCompleteness Completeness)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560) =>
         _capture.CaptureOcrOnlyAsync(monitor, ct, maxWidth);
 
-    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi)> CaptureOcrRegionOrFullAsync(
+    public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi, OcrCompleteness Completeness)> CaptureOcrRegionOrFullAsync(
         MonitorInfoDto monitor,
         Win32.RECT? preferredMonitorRelRoi,
         Func<IReadOnlyList<OcrLineInfo>, bool>? acceptRoiPredicate,
@@ -242,6 +242,7 @@ public interface IDesktopInputProvider : IDisposable
     void SetClipboardText(string text);
     ClipboardSnapshot CaptureClipboardSnapshot();
     bool TryWriteClipboardAndConfirm(string text, out uint sequenceNumber);
+    bool IsClipboardOwned(string expectedOwnedText, uint expectedSequenceNumber);
     bool TryRestoreClipboardIfOwned(ClipboardSnapshot prior, string expectedOwnedText, uint expectedSequenceNumber);
     int LaunchTarget(string target, string? arguments);
 }
@@ -288,6 +289,8 @@ public sealed class LiveDesktopInputProvider : IDesktopInputProvider
     public void SetClipboardText(string text) => InputEngine.SetClipboardText(text);
     public ClipboardSnapshot CaptureClipboardSnapshot() => InputEngine.CaptureClipboardSnapshot();
     public bool TryWriteClipboardAndConfirm(string text, out uint sequenceNumber) => InputEngine.TryWriteClipboardAndConfirm(text, out sequenceNumber);
+    public bool IsClipboardOwned(string expectedOwnedText, uint expectedSequenceNumber) =>
+        InputEngine.IsClipboardOwned(expectedOwnedText, expectedSequenceNumber);
     public bool TryRestoreClipboardIfOwned(ClipboardSnapshot prior, string expectedOwnedText, uint expectedSequenceNumber) =>
         InputEngine.TryRestoreClipboardIfOwned(prior, expectedOwnedText, expectedSequenceNumber);
     public int LaunchTarget(string target, string? arguments) => InputEngine.LaunchTarget(target, arguments);
