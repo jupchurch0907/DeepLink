@@ -267,23 +267,28 @@ internal static class P7InteractionAndTurnsTests
 
     private static async Task AdaptiveCursorGlide_TargetSizeDistanceProfiles_DisabledSmoothing_DeliberateDrag_TakeoverMidGlide_AndPreMouseDownRecheckAsync()
     {
-        // 1. Adaptive glide duration adapts to distance, target size, and SpeedProfile
-        int shortLargeTurbo = InputEngine.ComputeAdaptiveGlideDurationMs(80, 220, 56, SpeedProfile.Turbo, smoothCursorGlide: true);
-        int longLargeTurbo = InputEngine.ComputeAdaptiveGlideDurationMs(950, 220, 56, SpeedProfile.Turbo, smoothCursorGlide: true);
-        int longTinyTurbo = InputEngine.ComputeAdaptiveGlideDurationMs(950, 14, 14, SpeedProfile.Turbo, smoothCursorGlide: true);
+        // 1. Adaptive glide duration adapts to distance, target size, and SpeedProfile (Standard vs Hyperdrive)
+        int shortLargeStd = InputEngine.ComputeAdaptiveGlideDurationMs(80, 220, 56, SpeedProfile.Standard, smoothCursorGlide: true);
+        int longLargeStd = InputEngine.ComputeAdaptiveGlideDurationMs(950, 220, 56, SpeedProfile.Standard, smoothCursorGlide: true);
+        int longTinyStd = InputEngine.ComputeAdaptiveGlideDurationMs(950, 14, 14, SpeedProfile.Standard, smoothCursorGlide: true);
 
-        AssertEx.True(longLargeTurbo > shortLargeTurbo,
-            $"Long travel (950px -> {longLargeTurbo}ms) must glide longer than short hop (80px -> {shortLargeTurbo}ms)");
-        AssertEx.True(longTinyTurbo > longLargeTurbo,
-            $"Small 14x14 target ({longTinyTurbo}ms) must use a slower, finer approach than large 220x56 target ({longLargeTurbo}ms)");
+        AssertEx.True(longLargeStd > shortLargeStd,
+            $"Long travel (950px -> {longLargeStd}ms) must glide longer than short hop (80px -> {shortLargeStd}ms)");
+        AssertEx.True(longTinyStd > longLargeStd,
+            $"Small 14x14 target ({longTinyStd}ms) must use a slower, finer approach than large 220x56 target ({longLargeStd}ms)");
 
-        int hyperDur = InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Hyper, smoothCursorGlide: true);
-        int turboDur = InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Turbo, smoothCursorGlide: true);
-        int balancedDur = InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Balanced, smoothCursorGlide: true);
-        AssertEx.True(balancedDur > turboDur && turboDur > hyperDur && hyperDur > 0,
-            $"Expected Balanced ({balancedDur}ms) > Turbo ({turboDur}ms) > Hyper ({hyperDur}ms) > 0");
-        AssertEx.Equal(0, InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Balanced, smoothCursorGlide: false),
+        int hyperdriveDur = InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Hyperdrive, smoothCursorGlide: true);
+        int standardDur = InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Standard, smoothCursorGlide: true);
+        AssertEx.True(standardDur > hyperdriveDur && hyperdriveDur > 0,
+            $"Expected Standard ({standardDur}ms) > Hyperdrive ({hyperdriveDur}ms) > 0");
+        AssertEx.Equal(0, InputEngine.ComputeAdaptiveGlideDurationMs(600, 24, 24, SpeedProfile.Standard, smoothCursorGlide: false),
             "Disabled smoothing must return 0ms glide");
+
+        // Legacy settings migration check (Hyper -> Hyperdrive, Turbo/Balanced -> Standard)
+        AssertEx.Equal(SpeedProfile.Hyperdrive, new AppSettings { SpeedProfileName = "Hyper" }.GetSpeedProfile(), "Legacy Hyper must map to Hyperdrive");
+        AssertEx.Equal(SpeedProfile.Hyperdrive, new AppSettings { SpeedProfileName = "Hyperdrive" }.GetSpeedProfile(), "Hyperdrive must parse cleanly");
+        AssertEx.Equal(SpeedProfile.Standard, new AppSettings { SpeedProfileName = "Turbo" }.GetSpeedProfile(), "Legacy Turbo must map to Standard");
+        AssertEx.Equal(SpeedProfile.Standard, new AppSettings { SpeedProfileName = "Balanced" }.GetSpeedProfile(), "Legacy Balanced must map to Standard");
 
         // 2. Disabled smoothing dispatches 1 direct move & lands on exact small-target center; deliberate drag is preserved
         var clock = new FakeMonotonicClock();
@@ -291,7 +296,7 @@ internal static class P7InteractionAndTurnsTests
         using var engine = new InputEngine
         {
             ClockOverride = clock,
-            SpeedProfile = SpeedProfile.Turbo,
+            SpeedProfile = SpeedProfile.Standard,
             SmoothCursorGlide = false,
             RawSendInputOverride = inputs =>
             {

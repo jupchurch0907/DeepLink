@@ -70,7 +70,7 @@ internal static class Program
 
         try
         {
-            Out("=== DeepLink v1.7 Live Benchmark ===");
+            Out("=== DeepLink v1.7.1 Live Benchmark ===");
             var mm = new MonitorManager();
             var mons = mm.GetMonitors();
             var mon = mm.GetPrimaryMonitor();
@@ -133,19 +133,19 @@ internal static class Program
                 Out($"Windows listed: {wins.Count} in {swWin.ElapsedMilliseconds}ms | UIA Backend: {uia.BackendName} | Native OCR Available: {cap.NativeOcrAvailable}");
 
                 var swUi = Stopwatch.StartNew();
-                var uiOnly = cap.CaptureUiOnly(mon, 1280, SpeedProfile.Hyper);
+                var uiOnly = cap.CaptureUiOnly(mon, 1280, SpeedProfile.Hyperdrive);
                 swUi.Stop();
                 int withState = uiOnly.Elements.Count(e => e.HasFocus || e.ToggleState != null || e.IsSelected.HasValue || e.ExpandState != null || e.AutomationId != null);
                 Out($"UI-Only ({uiOnly.UiaBackend}): {uiOnly.Elements.Count} elements ({withState} with state/aid) in {swUi.ElapsedMilliseconds}ms | fg=\"{uiOnly.ForegroundWindow?.Title}\" ({uiOnly.ForegroundWindow?.ProcessName})");
 
                 // Warm up capture once, then measure
-                var c1 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyper, runOcr: true);
+                var c1 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyperdrive, runOcr: true);
                 var swFull = Stopwatch.StartNew();
-                var c2 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyper, runOcr: true);
+                var c2 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyperdrive, runOcr: true);
                 swFull.Stop();
 
                 var swNoImg = Stopwatch.StartNew();
-                var cNoImg = await cap.CaptureMonitorAsync(mon, includeImage: false, profile: SpeedProfile.Hyper, runOcr: true);
+                var cNoImg = await cap.CaptureMonitorAsync(mon, includeImage: false, profile: SpeedProfile.Hyperdrive, runOcr: true);
                 swNoImg.Stop();
 
                 int bogusStates = c2.Elements.Count(e => e.ToggleState == "indeterminate" || (e.IsReadOnly && e.ControlType is "Button" or "ListItem" or "TabItem"));
@@ -161,9 +161,9 @@ internal static class Program
 
                 // Nested region crop test (PNG + 50px grid + exact offset math)
                 var swCrop = Stopwatch.StartNew();
-                var crop1 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyper, runOcr: false,
+                var crop1 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyperdrive, runOcr: false,
                     regionX: 200, regionY: 100, regionW: 500, regionH: 350, previousImageCapture: c2);
-                var crop2 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyper, runOcr: false,
+                var crop2 = await cap.CaptureMonitorAsync(mon, profile: SpeedProfile.Hyperdrive, runOcr: false,
                     regionX: 50, regionY: 50, regionW: 200, regionH: 150, previousImageCapture: crop1);
                 swCrop.Stop();
                 Out($"Nested region crops: crop1={crop1.ImageWidth}x{crop1.ImageHeight} ({crop1.ImageMimeType}, grid={crop1.GridSpacingPx}px, off={crop1.CropOffsetMonitorX},{crop1.CropOffsetMonitorY}) -> crop2={crop2.ImageWidth}x{crop2.ImageHeight} ({crop2.ImageMimeType}, off={crop2.CropOffsetMonitorX},{crop2.CropOffsetMonitorY}) in {swCrop.ElapsedMilliseconds}ms");
@@ -171,7 +171,7 @@ internal static class Program
                 // Settle test on static desktop
                 var baseSnap = cap.CaptureSettleBaseline(mon);
                 var swSettle = Stopwatch.StartNew();
-                var (settleMs, sawChange) = await cap.WaitForVisualStabilityAsync(mon, 35, 900, CancellationToken.None, baseSnap, SpeedProfile.Hyper);
+                var (settleMs, sawChange) = await cap.WaitForVisualStabilityAsync(mon, 35, 900, CancellationToken.None, baseSnap, SpeedProfile.Hyperdrive);
                 swSettle.Stop();
                 Out($"Hyper Settle (idle): {settleMs}ms (wall={swSettle.ElapsedMilliseconds}ms, sawChange={sawChange}, dxgiBaseline={baseSnap.DxgiActive})");
             }

@@ -28,12 +28,12 @@ Because DeepLink runs locally as an Antigravity plugin, it runs on your existing
 
 ---
 
-## Key Features (v1.7.0)
+## Key Features (v1.7.1)
 
 - **GPU-Accelerated DXGI Capture & Zero-Readback Dirty-Rect Observation:** Uses zero-dependency COM `IDXGIOutputDuplication` (~3–6ms warm capture, ~2ms GPU-retained dirty-rect polling with deferred CPU readback, automatic GDI fallback on HDR/rotated outputs) and a single-owner multi-consumer display broker so pages and animations settle cleanly without redundant frame copies.
 - **3-Way Parallel Capture (DXGI + Native COM UIA3 + ROI-First Windows OCR):** Captures GPU pixels, single-IPC COM UIA3 trees (with `SetWinEventHook` change coalescing, popup/dropdown discovery, Z-order occlusion filtering, and clean pattern-verified states), and offline 1:1 native-resolution `Windows.Media.Ocr` (inspecting dirty regions first with bounded expansion) — zero external NuGet packages, zero API keys, and ~100ms end-to-end.
 - **Verified Semantic Batching (`ensure_checked`, `expect`, `changes_only`):** Chain multi-step desktop workflows inside a single `desktop_run_actions` call (~50–150ms/step locally without screenshot-per-click round-trips) with upfront whole-batch validation, `ensure_checked` idempotent toggle verification, optional `expect` postconditions, strict normalized `near_text` disambiguation, and compact `changes_only` baseline diffs.
-- **Adaptive Speed Profiles (Balanced / Turbo / Hyper) + Pre-Mouse-Down Recheck:** Eliminates Windows' default 15.6ms `Task.Delay` quantization via `timeBeginPeriod(1)`, adapts cursor glide to travel distance and target size, re-verifies live control identity right before mouse-down, and serializes ownership-verified clipboard pastes.
+- **Adaptive Speed Profiles (Standard / Hyperdrive) + Pre-Mouse-Down Recheck:** Eliminates Windows' default 15.6ms `Task.Delay` quantization via `timeBeginPeriod(1)`, adapts cursor glide to travel distance and target size, re-verifies live control identity right before mouse-down, and serializes ownership-verified clipboard pastes.
 - **Direct Verified Batches + Fast Executor Subagent (`deeplink-operator`):** Executes short unambiguous sequences directly in one verified batch or delegates exploratory multi-turn workflows to the bundled `flash` executor (`agents/deeplink-operator.md`) alongside 7 eager-loaded core MCP tools.
 - **Native Glowing DeepLink Cursor, Live Step Progress & Redaction:** Swaps the active Windows cursor to a high-DPI 32-bit ARGB glowing DeepLink pointer during live sessions with live HUD progress (`Step 1 of 3`, `Verifying 2 of 3`) while keeping raw typed text, secrets, and clipboard contents out of overlays and diagnostics.
 - **0ms Physical Mouse & Keyboard Takeover + Instant `ESC` Kill-Switch:** Clicking or moving your physical mouse—or typing on your physical keyboard—during active control yields immediately into latched warm-amber *"Your Turn"* pause mode until you resume, alongside a low-level `WH_KEYBOARD_LL` global `ESC` kill-switch, observation-blocked `desktop_pause_for_user` credential hand-offs, non-replay IPC (`OUTCOME_UNKNOWN`), UIPI elevated-window blocking, and host-enforced **Read-Only Observer Mode**.
@@ -147,16 +147,11 @@ DeepLink shows its live state around the target monitor at all times:
 
 Open the **DeepLink Control Panel** anytime from the Start Menu (**DeepLink Control Panel**) or by clicking the DeepLink icon in your Windows System Tray:
 
-- **Target Monitor & Preview Frame:** Choose your default framed display and preview the overlay before starting a session.
-- **Speed Profile (Balanced / Turbo / Hyper):** Pick between smooth visual glides (`Balanced`), brisk default execution (`Turbo`), or maximum native speed (`Hyper` — adaptive micro-glides and 12ms batch pacing) — with crisp 1280px capture across all three modes.
-- **Custom Glowing DeepLink Cursor:** Toggle the native glowing DeepLink cursor, halo, comet trail, and attached action pill on or off.
-- **Windows Native OCR (Native-Res Parallel):** Runs offline Windows 10/11 OCR in parallel with UIA3 on every capture so browsers, hybrid/WebView/Electron apps, remote desktops, and security dialogs are immediately readable and clickable by text.
-- **Yield Control on Physical Mouse Move:** Automatically pauses DeepLink into warm amber *"Your Turn"* mode the instant you move or click your physical mouse.
-- **Restrict Clicks Inside Framed Monitor:** Clamps mouse targets strictly inside the active framed display.
-- **Smooth Cursor Glide:** Animates pointer movement smoothly between targets so you can follow every click visually.
-- **Read-Only Observer Mode:** Host-enforced safety toggle that blocks all input actions while allowing screen reading and highlights.
-- **Require Clicking Resume After ESC:** Keeps automation locked after an `ESC` stop until you explicitly click **Resume / Clear ESC**.
-- **Live Action Feed:** Real-time timestamped log of every tool call and desktop action.
+- **Speed Profile (Standard / Hyperdrive):** Pick between fast, crisp adaptive glides (`Standard`) or maximum native speed (`Hyperdrive` — 18ms micro-glides and 12ms batch pacing) with crisp 1280px capture across both modes.
+- **Default Display (Fallback) & Preview Frame:** DeepLink automatically locates named apps across all displays; choose your preferred fallback display and preview the glowing overlay border anytime.
+- **Organized Vision & Safety Toggles:** Grouped pill switches for **Vision & Pointer** (custom cursor, smooth glide, Windows Native OCR) and **Safety & Control** (instant physical mouse/keyboard takeover, Read-Only Observer Mode, frame boundary lock, and optional hard ESC resume lock).
+- **Hardware Takeover & Contextual Resume:** Shows your instant hardware shortcuts (`ESC` to stop, mouse/typing to take over) with a contextual **Resume Control** button that lights up whenever DeepLink is paused or locked.
+- **Live Action Feed:** Real-time timestamped log of every tool call and desktop action with live event count.
 
 ---
 
@@ -258,8 +253,8 @@ dotnet publish .\src\GeminiDesktop\GeminiDesktop.csproj -c Release -o .\dist --n
 To publish a new GitHub Release automatically via GitHub Actions (`.github/workflows/release.yml`), tag a commit with a `v`-prefixed version and push the tag:
 
 ```powershell
-git tag v1.7.0
-git push origin v1.7.0
+git tag v1.7.1
+git push origin v1.7.1
 ```
 
 GitHub Actions builds a self-contained `win-x64` release bundle, computes its SHA-256 checksum, and creates the GitHub Release with `DeepLink-win-x64.zip` and `DeepLink-win-x64.zip.sha256` attached.

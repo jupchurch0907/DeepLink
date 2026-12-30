@@ -82,22 +82,12 @@ public partial class ControlPanelWindow : Window
             LockMonitorCheck.IsChecked = _controller.RestrictToFramedMonitor;
             HardEscLockCheck.IsChecked = _controller.RequireManualResumeAfterEsc;
 
-            string tag = _controller.SpeedProfile.ToString();
-            foreach (ComboBoxItem item in SpeedProfileCombo.Items)
-            {
-                if (string.Equals(item.Tag?.ToString(), tag, StringComparison.OrdinalIgnoreCase))
-                {
-                    SpeedProfileCombo.SelectedItem = item;
-                    break;
-                }
-            }
+            StandardProfileRadio.IsChecked = _controller.SpeedProfile == SpeedProfile.Standard;
+            HyperdriveProfileRadio.IsChecked = _controller.SpeedProfile == SpeedProfile.Hyperdrive;
 
-            SpeedProfileHint.Text = _controller.SpeedProfile switch
-            {
-                SpeedProfile.Hyper => "16ms micro-glide, 12ms batch pacing, crisp 1280px",
-                SpeedProfile.Turbo => "32ms brisk glide, fast settle, crisp 1280px",
-                _ => "60ms smooth glide, full visual cues, crisp 1280px"
-            };
+            SpeedProfileHint.Text = _controller.SpeedProfile == SpeedProfile.Hyperdrive
+                ? "Hyperdrive active · 18ms micro-glides, 12ms pacing, 1280px"
+                : "Standard active · adaptive glides, fast settle, 1280px";
         }
         finally
         {
@@ -126,9 +116,15 @@ public partial class ControlPanelWindow : Window
         {
             _logs.Add(entry);
             while (_logs.Count > 250) _logs.RemoveAt(0);
+            UpdateActionCountLabel();
             if (_logs.Count > 0)
                 ActionLogList.ScrollIntoView(_logs[^1]);
         });
+    }
+
+    private void UpdateActionCountLabel()
+    {
+        ActionCountText.Text = _logs.Count == 1 ? " · 1 event" : $" · {_logs.Count} events";
     }
 
     private void UpdateStateUi(SessionState state, MonitorInfoDto monitor)
@@ -141,7 +137,7 @@ public partial class ControlPanelWindow : Window
                     StatusBadge.Background = new SolidColorBrush(Color.FromRgb(13, 45, 52));
                     StatusBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(45, 212, 191));
                     StatusIndicatorDot.Fill = new SolidColorBrush(Color.FromRgb(45, 212, 191));
-                    StatusBadgeText.Text = $"Observer · Monitor {monitor.Index}";
+                    StatusBadgeText.Text = $"Observer · Mon {monitor.Index}";
                 }
                 else
                 {
@@ -150,6 +146,7 @@ public partial class ControlPanelWindow : Window
                     StatusIndicatorDot.Fill = new SolidColorBrush(Color.FromRgb(56, 189, 248));
                     StatusBadgeText.Text = $"Active ({_controller.SpeedProfile}) · Mon {monitor.Index}";
                 }
+                SetResumeBannerState(canResume: false, isEscLock: false);
                 break;
 
             case SessionState.PausedForUser:
@@ -157,6 +154,7 @@ public partial class ControlPanelWindow : Window
                 StatusBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(251, 191, 36));
                 StatusIndicatorDot.Fill = new SolidColorBrush(Color.FromRgb(251, 191, 36));
                 StatusBadgeText.Text = $"Paused · Your Turn (Mon {monitor.Index})";
+                SetResumeBannerState(canResume: true, isEscLock: false);
                 break;
 
             case SessionState.AbortedByEsc:
@@ -164,14 +162,41 @@ public partial class ControlPanelWindow : Window
                 StatusBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(239, 68, 68));
                 StatusIndicatorDot.Fill = new SolidColorBrush(Color.FromRgb(239, 68, 68));
                 StatusBadgeText.Text = "Stopped by ESC";
+                SetResumeBannerState(canResume: true, isEscLock: true);
                 break;
 
             default:
-                StatusBadge.Background = new SolidColorBrush(Color.FromRgb(30, 41, 59));
-                StatusBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(51, 65, 85));
+                StatusBadge.Background = new SolidColorBrush(Color.FromRgb(22, 32, 51));
+                StatusBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(46, 63, 95));
                 StatusIndicatorDot.Fill = new SolidColorBrush(Color.FromRgb(100, 116, 139));
-                StatusBadgeText.Text = "Idle";
+                StatusBadgeText.Text = "Idle · Ready";
+                SetResumeBannerState(canResume: false, isEscLock: false);
                 break;
+        }
+    }
+
+    private void SetResumeBannerState(bool canResume, bool isEscLock)
+    {
+        ResumeBtn.IsEnabled = canResume;
+        if (canResume)
+        {
+            ResumeBtn.Content = isEscLock ? "Clear ESC & Resume" : "Resume Control";
+            ResumeBtn.Background = new SolidColorBrush(isEscLock ? Color.FromRgb(153, 27, 27) : Color.FromRgb(180, 83, 9));
+            ResumeBtn.BorderBrush = new SolidColorBrush(isEscLock ? Color.FromRgb(248, 113, 113) : Color.FromRgb(251, 191, 36));
+            ResumeBtn.Foreground = System.Windows.Media.Brushes.White;
+            HardwareControlBanner.BorderBrush = new SolidColorBrush(isEscLock ? Color.FromRgb(239, 68, 68) : Color.FromRgb(251, 191, 36));
+            HardwareBannerHint.Text = isEscLock
+                ? "Automation halted by ESC — click to clear lock"
+                : "Paused in Your Turn mode — click when ready to hand back";
+        }
+        else
+        {
+            ResumeBtn.Content = "Resume Control";
+            ResumeBtn.Background = new SolidColorBrush(Color.FromRgb(27, 37, 59));
+            ResumeBtn.BorderBrush = new SolidColorBrush(Color.FromRgb(45, 59, 89));
+            ResumeBtn.Foreground = new SolidColorBrush(Color.FromRgb(203, 213, 225));
+            HardwareControlBanner.BorderBrush = new SolidColorBrush(Color.FromRgb(31, 43, 68));
+            HardwareBannerHint.Text = "Instant takeover (no UI click needed)";
         }
     }
 
@@ -184,14 +209,13 @@ public partial class ControlPanelWindow : Window
         }
     }
 
-    private void SpeedProfileCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void SpeedProfileRadio_Checked(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded || _suppressSelectionEvent) return;
-        if (SpeedProfileCombo.SelectedItem is ComboBoxItem item &&
-            Enum.TryParse<SpeedProfile>(item.Tag?.ToString(), ignoreCase: true, out var profile))
-        {
-            _controller.SpeedProfile = profile;
-        }
+        if (HyperdriveProfileRadio.IsChecked == true)
+            _controller.SpeedProfile = SpeedProfile.Hyperdrive;
+        else if (StandardProfileRadio.IsChecked == true)
+            _controller.SpeedProfile = SpeedProfile.Standard;
     }
 
     private void RefreshMonitorsBtn_Click(object sender, RoutedEventArgs e) => RefreshMonitors();
@@ -221,9 +245,11 @@ public partial class ControlPanelWindow : Window
         _controller.RequireManualResumeAfterEsc = HardEscLockCheck.IsChecked == true;
     }
 
-    private void StopNowBtn_Click(object sender, RoutedEventArgs e) => _controller.TriggerEmergencyStop("Control Panel Stop button");
-
     private void ResumeBtn_Click(object sender, RoutedEventArgs e) => _controller.ResumeUserControl("Control Panel");
 
-    private void ClearLogBtn_Click(object sender, RoutedEventArgs e) => _logs.Clear();
+    private void ClearLogBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _logs.Clear();
+        UpdateActionCountLabel();
+    }
 }

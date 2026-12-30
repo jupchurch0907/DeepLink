@@ -8,7 +8,7 @@ public sealed class AppSettings
 {
     public int TargetMonitorIndex { get; set; } = 0; // 0 = auto primary
     public bool TurboMode { get; set; } = false;
-    public string SpeedProfileName { get; set; } = "Turbo"; // Balanced, Turbo, Hyper
+    public string SpeedProfileName { get; set; } = nameof(SpeedProfile.Standard); // Standard, Hyperdrive
     public bool ShowCustomCursor { get; set; } = true;
     public bool RestrictToFramedMonitor { get; set; } = true;
     public bool SmoothCursorGlide { get; set; } = true;
@@ -19,15 +19,18 @@ public sealed class AppSettings
 
     public SpeedProfile GetSpeedProfile()
     {
-        if (Enum.TryParse<SpeedProfile>(SpeedProfileName, ignoreCase: true, out var parsed))
-            return parsed;
-        return TurboMode ? SpeedProfile.Turbo : SpeedProfile.Balanced;
+        if (string.Equals(SpeedProfileName, nameof(SpeedProfile.Hyperdrive), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(SpeedProfileName, "Hyper", StringComparison.OrdinalIgnoreCase))
+        {
+            return SpeedProfile.Hyperdrive;
+        }
+        return SpeedProfile.Standard;
     }
 
     public void SetSpeedProfile(SpeedProfile profile)
     {
         SpeedProfileName = profile.ToString();
-        TurboMode = profile != SpeedProfile.Balanced;
+        TurboMode = profile == SpeedProfile.Hyperdrive;
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -50,11 +53,8 @@ public sealed class AppSettings
                 var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts);
                 if (loaded != null)
                 {
-                    // Migrate legacy settings files that only persisted TurboMode
-                    if (!json.Contains(nameof(SpeedProfileName), StringComparison.OrdinalIgnoreCase))
-                    {
-                        loaded.SpeedProfileName = loaded.TurboMode ? nameof(SpeedProfile.Turbo) : nameof(SpeedProfile.Balanced);
-                    }
+                    // Normalize legacy settings files (Balanced/Turbo -> Standard, Hyper -> Hyperdrive)
+                    loaded.SpeedProfileName = loaded.GetSpeedProfile().ToString();
                     return loaded;
                 }
             }

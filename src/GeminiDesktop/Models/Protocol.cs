@@ -5,9 +5,8 @@ namespace GeminiDesktop.Models;
 
 public enum SpeedProfile
 {
-    Balanced,
-    Turbo,
-    Hyper
+    Standard,
+    Hyperdrive
 }
 
 public static class IpcProtocol

@@ -54,7 +54,7 @@ public sealed class TrayHostApp : IDisposable
         };
         menu.Items.Add(openItem);
 
-        var monitorMenu = new WinForms.ToolStripMenuItem("Target Monitor");
+        var monitorMenu = new WinForms.ToolStripMenuItem("Default Display (Fallback)");
         monitorMenu.DropDownOpening += (_, _) =>
         {
             monitorMenu.DropDownItems.Clear();
@@ -71,22 +71,20 @@ public sealed class TrayHostApp : IDisposable
         menu.Items.Add(monitorMenu);
 
         var speedMenu = new WinForms.ToolStripMenuItem("Speed Profile");
-        var balItem = new WinForms.ToolStripMenuItem("Balanced (smooth visual)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Balanced);
-        var turboItem = new WinForms.ToolStripMenuItem("Turbo (fast & crisp)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Turbo);
-        var hyperItem = new WinForms.ToolStripMenuItem("Hyper (Max native speed)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Hyper);
-        speedMenu.DropDownItems.AddRange(new WinForms.ToolStripItem[] { balItem, turboItem, hyperItem });
+        var stdItem = new WinForms.ToolStripMenuItem("Standard (fast & crisp)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Standard);
+        var hyperItem = new WinForms.ToolStripMenuItem("Hyperdrive (max native speed)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Hyperdrive);
+        speedMenu.DropDownItems.AddRange(new WinForms.ToolStripItem[] { stdItem, hyperItem });
         speedMenu.DropDownOpening += (_, _) =>
         {
-            balItem.Checked = _controller.SpeedProfile == SpeedProfile.Balanced;
-            turboItem.Checked = _controller.SpeedProfile == SpeedProfile.Turbo;
-            hyperItem.Checked = _controller.SpeedProfile == SpeedProfile.Hyper;
+            stdItem.Checked = _controller.SpeedProfile == SpeedProfile.Standard;
+            hyperItem.Checked = _controller.SpeedProfile == SpeedProfile.Hyperdrive;
         };
         menu.Items.Add(speedMenu);
 
         menu.Items.Add(new WinForms.ToolStripMenuItem("Preview Monitor Frame", null, async (_, _) => await _controller.PreviewFrameAsync(2600)));
         menu.Items.Add(new WinForms.ToolStripMenuItem("Preview All Monitors", null, async (_, _) => await _controller.PreviewAllMonitorsAsync(2600)));
 
-        var mouseTakeoverItem = new WinForms.ToolStripMenuItem("Yield on Physical Mouse Move") { CheckOnClick = true, Checked = _controller.YieldOnMouseMove };
+        var mouseTakeoverItem = new WinForms.ToolStripMenuItem("Instant Physical Takeover (Mouse & Keyboard)") { CheckOnClick = true, Checked = _controller.YieldOnMouseMove };
         mouseTakeoverItem.Click += (_, _) => _controller.YieldOnMouseMove = mouseTakeoverItem.Checked;
 
         var observerItem = new WinForms.ToolStripMenuItem("Read-Only Observer Mode") { CheckOnClick = true, Checked = _controller.ReadOnlyObserverMode };

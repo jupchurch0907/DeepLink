@@ -63,7 +63,7 @@ public sealed class ScreenCaptureService : IDisposable
     /// Fast zero-image UI tree snapshot (typically 15-80ms with UIA3) so DeepLink can verify UI state,
     /// read fields, or locate element_ids without sending a screenshot over the wire.
     /// </summary>
-    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Turbo, int startingElementId = 1)
+    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1)
     {
         int targetW = monitor.Width > targetWidth ? targetWidth : monitor.Width;
         double ratio = (double)targetW / monitor.Width;
@@ -76,7 +76,7 @@ public sealed class ScreenCaptureService : IDisposable
         var fgWin = windows.FirstOrDefault(w => w.IsForeground);
         var elements = _uia.CollectInteractiveElements(
             monitor, 0, 0, monitor.Width, monitor.Height, scaleX, scaleY, windows,
-            timeoutMs: profile == SpeedProfile.Hyper ? 260 : 420,
+            timeoutMs: profile == SpeedProfile.Hyperdrive ? 260 : 420,
             startingElementId: startingElementId);
         sw.Stop();
 
@@ -194,7 +194,7 @@ public sealed class ScreenCaptureService : IDisposable
     /// </summary>
     public (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(
         List<MonitorInfoDto> monitors,
-        SpeedProfile profile = SpeedProfile.Turbo)
+        SpeedProfile profile = SpeedProfile.Standard)
     {
         int count = monitors.Count;
         int cols = count == 1 ? 1 : 2;
@@ -289,7 +289,7 @@ public sealed class ScreenCaptureService : IDisposable
             }
         }
 
-        byte[] jpegBytes = EncodeJpeg(canvas, profile == SpeedProfile.Balanced ? 80L : 78L);
+        byte[] jpegBytes = EncodeJpeg(canvas, 78L);
         string savedPath = Path.Combine(_captureDir, "all_monitors.jpg");
         SaveBytesFireAndForget(savedPath, jpegBytes);
 
@@ -310,7 +310,7 @@ public sealed class ScreenCaptureService : IDisposable
         bool includeUiTree = true,
         bool includeImage = true,
         bool fullResolution = false,
-        SpeedProfile profile = SpeedProfile.Turbo,
+        SpeedProfile profile = SpeedProfile.Standard,
         bool? showGrid = null,
         bool? runOcr = null,
         bool enableAutoOcr = true,
@@ -376,7 +376,7 @@ public sealed class ScreenCaptureService : IDisposable
 
         int uiaTimeoutMs = isRemoteCanvas
             ? 70
-            : (profile == SpeedProfile.Hyper ? 240 : profile == SpeedProfile.Turbo ? 340 : 480);
+            : (profile == SpeedProfile.Hyperdrive ? 240 : 340);
 
         long uiaMs = 0;
         var uiaTask = (includeUiTree || (includeImage && annotate == true)) && !isElevatedFg
@@ -510,7 +510,7 @@ public sealed class ScreenCaptureService : IDisposable
                 }
                 else
                 {
-                    long jpegQuality = fullResolution ? 88L : (profile == SpeedProfile.Balanced ? 84L : 82L);
+                    long jpegQuality = fullResolution ? 88L : 82L;
                     encodedBytes = EncodeJpeg(workingBmp, jpegQuality);
                     mimeType = "image/jpeg";
                     fileName = "latest.jpg";
@@ -608,21 +608,18 @@ public sealed class ScreenCaptureService : IDisposable
         int maxWaitMs,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo)
+        SpeedProfile profile = SpeedProfile.Standard)
     {
         var sw = Stopwatch.StartNew();
         int initialDelay = Math.Clamp(minWaitMs, 20, 1200);
         await InputEngine.PreciseDelayAsync(initialDelay, ct);
 
         int capMs = Math.Clamp(maxWaitMs, initialDelay + 120, 6000);
-        int responseWaitCap = profile switch
-        {
-            SpeedProfile.Hyper => Math.Min(capMs, 175),
-            SpeedProfile.Turbo => Math.Min(capMs, 280),
-            _ => Math.Min(capMs, 400)
-        };
+        int responseWaitCap = profile == SpeedProfile.Hyperdrive
+            ? Math.Min(capMs, 175)
+            : Math.Min(capMs, 280);
 
-        int pollIntervalMs = profile == SpeedProfile.Hyper ? 35 : 60;
+        int pollIntervalMs = profile == SpeedProfile.Hyperdrive ? 35 : 60;
         long significantDirtyPx = Math.Max(2200, (long)(monitor.Width * monitor.Height * 0.0012));
 
         // Fast Path: DXGI dirty-rect hardware event polling
@@ -729,7 +726,7 @@ public sealed class ScreenCaptureService : IDisposable
         IMonotonicClock clock,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo)
+        SpeedProfile profile = SpeedProfile.Standard)
     {
         return WaitForExplicitVisualChangeCoreAsync(
             monitor,
@@ -756,7 +753,7 @@ public sealed class ScreenCaptureService : IDisposable
         long startMs = clock.ElapsedMs;
         int budgetMs = Math.Clamp(timeoutMs, 0, 20000);
         long deadlineMs = startMs + budgetMs;
-        int pollMs = profile == SpeedProfile.Hyper ? 35 : 60;
+        int pollMs = profile == SpeedProfile.Hyperdrive ? 35 : 60;
         long significantDirtyPx = Math.Max(2200, (long)(monitor.Width * monitor.Height * 0.0012));
 
         SettleBaseline effectiveBase = baseline ?? new SettleBaseline

@@ -253,7 +253,7 @@ public static class McpStdioServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "deeplink",
-                ["version"] = "1.7.0"
+                ["version"] = "1.7.1"
             },
             ["instructions"] =
                 "DeepLink v1.7 controls the user's Windows desktop with GPU DXGI capture, native COM UIA3, native-resolution Windows OCR, glowing monitor frame, custom DeepLink cursor, physical mouse/typing takeover, and global ESC kill-switch. " +

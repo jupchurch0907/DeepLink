@@ -115,7 +115,7 @@ internal static class P2HonestWaitsTests
 
     private static async Task SyntheticVisualChangeAt1s_And7500ms_SucceedsAcrossProfilesAndBackendsAsync()
     {
-        var profiles = new[] { SpeedProfile.Balanced, SpeedProfile.Turbo, SpeedProfile.Hyper };
+        var profiles = new[] { SpeedProfile.Standard, SpeedProfile.Hyperdrive };
         var backends = new[] { "DXGI", "GDI" };
 
         foreach (var profile in profiles)
@@ -148,7 +148,7 @@ internal static class P2HonestWaitsTests
         foreach (var backend in backends)
         {
             using var rig = new HeadlessTestRig();
-            rig.Controller.SpeedProfile = SpeedProfile.Turbo;
+            rig.Controller.SpeedProfile = SpeedProfile.Standard;
             rig.Inspection.CaptureBackendName = backend;
 
             long start = rig.Clock.ElapsedMs;
@@ -170,7 +170,7 @@ internal static class P2HonestWaitsTests
 
     private static async Task NoVisualChangeFailsAtExactDeadline_BothSeeAfter_AllProfiles_BothBackendsAsync()
     {
-        var profiles = new[] { SpeedProfile.Balanced, SpeedProfile.Turbo, SpeedProfile.Hyper };
+        var profiles = new[] { SpeedProfile.Standard, SpeedProfile.Hyperdrive };
         var backends = new[] { "DXGI", "GDI" };
         var seeAfterValues = new[] { false, true };
 

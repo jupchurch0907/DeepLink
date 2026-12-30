@@ -22,7 +22,7 @@ public sealed class InputDeliveryException : Exception
 }
 
 /// <summary>
-/// High-precision Windows input engine supporting Balanced, Turbo, and Hyper
+/// High-precision Windows input engine supporting Standard and Hyperdrive
 /// speed profiles. Uses 1ms multimedia timer resolution (timeBeginPeriod) to eliminate Windows'
 /// default 15.6ms Task.Delay quantization, chunked Unicode bursts, terminal-safe paste logic,
 /// and instant CancellationToken checks for ESC / physical mouse takeover.
@@ -38,7 +38,7 @@ public sealed class InputEngine : IDisposable
     private int _lastSyntheticY;
 
     public bool SmoothCursorGlide { get; set; } = true;
-    public SpeedProfile SpeedProfile { get; set; } = SpeedProfile.Turbo;
+    public SpeedProfile SpeedProfile { get; set; } = SpeedProfile.Standard;
     public IMonotonicClock? ClockOverride { get; set; }
     public (int X, int Y) LastSyntheticCursor => (_lastSyntheticX, _lastSyntheticY);
     public Action<int, int>? OnSyntheticCursorMove { get; set; }
@@ -58,12 +58,7 @@ public sealed class InputEngine : IDisposable
         if (!smoothCursorGlide || distancePx < 10.0)
             return 0;
 
-        double baseMs = profile switch
-        {
-            SpeedProfile.Hyper => 18.0,
-            SpeedProfile.Turbo => 34.0,
-            _ => 64.0
-        };
+        double baseMs = profile == SpeedProfile.Hyperdrive ? 18.0 : 34.0;
 
         double distFactor = Math.Clamp(Math.Sqrt(distancePx / 400.0), 0.45, 1.90);
 
@@ -92,10 +87,8 @@ public sealed class InputEngine : IDisposable
 
     public bool TurboMode
     {
-        get => SpeedProfile != SpeedProfile.Balanced;
-        set => SpeedProfile = value
-            ? (SpeedProfile == SpeedProfile.Hyper ? SpeedProfile.Hyper : SpeedProfile.Turbo)
-            : SpeedProfile.Balanced;
+        get => SpeedProfile == SpeedProfile.Hyperdrive;
+        set => SpeedProfile = value ? SpeedProfile.Hyperdrive : SpeedProfile.Standard;
     }
 
     private static readonly Dictionary<string, ushort> KeyMap = new(StringComparer.OrdinalIgnoreCase)
@@ -218,12 +211,9 @@ public sealed class InputEngine : IDisposable
         bool isSmallTarget = targetSize.HasValue && Math.Min(targetSize.Value.Width, targetSize.Value.Height) <= 24;
         int extraPrecisionSteps = isSmallTarget ? 2 : 0;
 
-        int steps = SpeedProfile switch
-        {
-            SpeedProfile.Hyper => Math.Clamp(glideMs / 4, 2 + (isSmallTarget ? 1 : 0), 6 + extraPrecisionSteps),
-            SpeedProfile.Turbo => Math.Clamp(glideMs / 5, 3 + (isSmallTarget ? 1 : 0), 9 + extraPrecisionSteps),
-            _ => Math.Clamp(glideMs / 6, 5 + (isSmallTarget ? 1 : 0), 13 + extraPrecisionSteps)
-        };
+        int steps = SpeedProfile == SpeedProfile.Hyperdrive
+            ? Math.Clamp(glideMs / 4, 2 + (isSmallTarget ? 1 : 0), 6 + extraPrecisionSteps)
+            : Math.Clamp(glideMs / 5, 3 + (isSmallTarget ? 1 : 0), 9 + extraPrecisionSteps);
         int delayPerStep = Math.Max(2, glideMs / steps);
         int easePower = isSmallTarget ? 4 : 3;
 
@@ -252,7 +242,7 @@ public sealed class InputEngine : IDisposable
         Func<(int ScreenX, int ScreenY)>? preMouseDownRecheck = null)
     {
         await MoveCursorAsync(screenX, screenY, ct, targetSize: targetSize);
-        int preClickMs = SpeedProfile switch { SpeedProfile.Hyper => 4, SpeedProfile.Turbo => 8, _ => 14 };
+        int preClickMs = SpeedProfile == SpeedProfile.Hyperdrive ? 4 : 8;
         await DelayInternalAsync(preClickMs, ct);
         ThrowIfStopped(ct);
 
@@ -284,8 +274,8 @@ public sealed class InputEngine : IDisposable
                 _ => (Win32.MOUSEEVENTF_LEFTDOWN, Win32.MOUSEEVENTF_LEFTUP)
             };
 
-            int holdMs = SpeedProfile switch { SpeedProfile.Hyper => 5, SpeedProfile.Turbo => 8, _ => 12 };
-            int betweenClicksMs = SpeedProfile switch { SpeedProfile.Hyper => 18, SpeedProfile.Turbo => 26, _ => 38 };
+            int holdMs = SpeedProfile == SpeedProfile.Hyperdrive ? 5 : 8;
+            int betweenClicksMs = SpeedProfile == SpeedProfile.Hyperdrive ? 18 : 26;
 
             int count = Math.Clamp(clicks, 1, 3);
             for (int i = 0; i < count; i++)
@@ -319,18 +309,18 @@ public sealed class InputEngine : IDisposable
             _ => (Win32.MOUSEEVENTF_LEFTDOWN, Win32.MOUSEEVENTF_LEFTUP)
         };
 
-        int approachMs = SpeedProfile switch { SpeedProfile.Hyper => 24, SpeedProfile.Turbo => 40, _ => 70 };
-        int dragMs = SpeedProfile switch { SpeedProfile.Hyper => 70, SpeedProfile.Turbo => 100, _ => 160 };
+        int approachMs = SpeedProfile == SpeedProfile.Hyperdrive ? 24 : 40;
+        int dragMs = SpeedProfile == SpeedProfile.Hyperdrive ? 70 : 100;
 
         await MoveCursorAsync(fromX, fromY, ct, approachMs);
-        await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyper ? 12 : 22, ct);
+        await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 12 : 22, ct);
         ThrowIfStopped(ct);
         SendMouseFlags(downFlag);
         try
         {
-            await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyper ? 16 : 28, ct);
+            await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 16 : 28, ct);
             await MoveCursorAsync(toX, toY, ct, dragMs);
-            await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyper ? 14 : 24, ct);
+            await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 14 : 24, ct);
         }
         finally
         {
@@ -342,18 +332,18 @@ public sealed class InputEngine : IDisposable
     {
         if (screenX.HasValue && screenY.HasValue)
         {
-            await MoveCursorAsync(screenX.Value, screenY.Value, ct, SpeedProfile == SpeedProfile.Hyper ? 16 : 36);
-            await PreciseDelayAsync(SpeedProfile == SpeedProfile.Hyper ? 6 : 10, ct);
+            await MoveCursorAsync(screenX.Value, screenY.Value, ct, SpeedProfile == SpeedProfile.Hyperdrive ? 16 : 36);
+            await PreciseDelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 6 : 10, ct);
         }
 
-        int notchDelay = SpeedProfile switch { SpeedProfile.Hyper => 4, SpeedProfile.Turbo => 7, _ => 12 };
+        int notchDelay = SpeedProfile == SpeedProfile.Hyperdrive ? 4 : 7;
         if (deltaY != 0)
         {
             int notches = Math.Clamp(deltaY, -30, 30);
             int step = Math.Sign(notches);
             int abs = Math.Abs(notches);
-            // In Hyper/Turbo mode, batch 2 notches per wheel event for large scrolls to stay super snappy
-            int batch = (SpeedProfile != SpeedProfile.Balanced && abs >= 6) ? 2 : 1;
+            // Batch 2 notches per wheel event for large scrolls to stay super snappy
+            int batch = abs >= 6 ? 2 : 1;
             int remaining = abs;
             while (remaining > 0)
             {
@@ -388,18 +378,8 @@ public sealed class InputEngine : IDisposable
         if (string.IsNullOrEmpty(text)) return;
 
         string normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
-        int chunkSize = SpeedProfile switch
-        {
-            SpeedProfile.Hyper => 32,
-            SpeedProfile.Turbo => 20,
-            _ => 8
-        };
-        int chunkDelayMs = SpeedProfile switch
-        {
-            SpeedProfile.Hyper => 2,
-            SpeedProfile.Turbo => 3,
-            _ => 6
-        };
+        int chunkSize = SpeedProfile == SpeedProfile.Hyperdrive ? 32 : 20;
+        int chunkDelayMs = SpeedProfile == SpeedProfile.Hyperdrive ? 2 : 3;
 
         var pending = new List<char>(chunkSize);
         void FlushPending()
@@ -473,8 +453,8 @@ public sealed class InputEngine : IDisposable
 
         try
         {
-            int keyDelay = SpeedProfile switch { SpeedProfile.Hyper => 4, SpeedProfile.Turbo => 7, _ => 11 };
-            int holdDelay = SpeedProfile switch { SpeedProfile.Hyper => 8, SpeedProfile.Turbo => 12, _ => 18 };
+            int keyDelay = SpeedProfile == SpeedProfile.Hyperdrive ? 4 : 7;
+            int holdDelay = SpeedProfile == SpeedProfile.Hyperdrive ? 8 : 12;
             foreach (var vk in vks)
             {
                 ThrowIfStopped(ct);

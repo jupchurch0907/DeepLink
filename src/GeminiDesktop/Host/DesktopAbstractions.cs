@@ -51,21 +51,21 @@ public interface IDesktopInspectionProvider : IDisposable
     bool MoveWindowToMonitor(long handle, MonitorInfoDto monitor, bool maximize = false);
     bool TryDirectInvoke(int screenX, int screenY, out string patternUsed);
     bool TryDirectSetValue(int screenX, int screenY, string value);
-    ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Turbo, int startingElementId = 1);
+    ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1);
     Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560);
     Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend, bool UsedTightRoi)> CaptureOcrRegionOrFullAsync(
         MonitorInfoDto monitor,
         Win32.RECT? preferredMonitorRelRoi,
         Func<IReadOnlyList<OcrLineInfo>, bool>? acceptRoiPredicate,
         CancellationToken ct);
-    (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(List<MonitorInfoDto> monitors, SpeedProfile profile = SpeedProfile.Turbo);
+    (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(List<MonitorInfoDto> monitors, SpeedProfile profile = SpeedProfile.Standard);
     Task<ScreenCaptureResult> CaptureMonitorAsync(
         MonitorInfoDto monitor,
         bool? annotate = null,
         bool includeUiTree = true,
         bool includeImage = true,
         bool fullResolution = false,
-        SpeedProfile profile = SpeedProfile.Turbo,
+        SpeedProfile profile = SpeedProfile.Standard,
         bool? showGrid = null,
         bool? runOcr = null,
         bool enableAutoOcr = true,
@@ -84,14 +84,14 @@ public interface IDesktopInspectionProvider : IDisposable
         int maxWaitMs,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo);
+        SpeedProfile profile = SpeedProfile.Standard);
     Task<(bool Changed, int ElapsedMs)> WaitForExplicitVisualChangeAsync(
         MonitorInfoDto monitor,
         int timeoutMs,
         IMonotonicClock clock,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo);
+        SpeedProfile profile = SpeedProfile.Standard);
 }
 
 public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
@@ -150,7 +150,7 @@ public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
     public bool TryDirectInvoke(int screenX, int screenY, out string patternUsed) => _uia.TryDirectInvoke(screenX, screenY, out patternUsed);
     public bool TryDirectSetValue(int screenX, int screenY, string value) => _uia.TryDirectSetValue(screenX, screenY, value);
 
-    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Turbo, int startingElementId = 1) =>
+    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1) =>
         _capture.CaptureUiOnly(monitor, targetWidth, profile, startingElementId);
 
     public Task<(List<OcrLineInfo> Lines, long OcrMs, string Backend)> CaptureOcrOnlyAsync(MonitorInfoDto monitor, CancellationToken ct, int maxWidth = 2560) =>
@@ -163,7 +163,7 @@ public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
         CancellationToken ct) =>
         _capture.CaptureOcrRegionOrFullAsync(monitor, preferredMonitorRelRoi, acceptRoiPredicate, ct);
 
-    public (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(List<MonitorInfoDto> monitors, SpeedProfile profile = SpeedProfile.Turbo) =>
+    public (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(List<MonitorInfoDto> monitors, SpeedProfile profile = SpeedProfile.Standard) =>
         _capture.CaptureAllMonitorsOverview(monitors, profile);
 
     public Task<ScreenCaptureResult> CaptureMonitorAsync(
@@ -172,7 +172,7 @@ public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
         bool includeUiTree = true,
         bool includeImage = true,
         bool fullResolution = false,
-        SpeedProfile profile = SpeedProfile.Turbo,
+        SpeedProfile profile = SpeedProfile.Standard,
         bool? showGrid = null,
         bool? runOcr = null,
         bool enableAutoOcr = true,
@@ -198,7 +198,7 @@ public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
         int maxWaitMs,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo) =>
+        SpeedProfile profile = SpeedProfile.Standard) =>
         _capture.WaitForVisualStabilityAsync(monitor, minWaitMs, maxWaitMs, ct, baseline, profile);
 
     public Task<(bool Changed, int ElapsedMs)> WaitForExplicitVisualChangeAsync(
@@ -207,7 +207,7 @@ public sealed class LiveDesktopInspectionProvider : IDesktopInspectionProvider
         IMonotonicClock clock,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo) =>
+        SpeedProfile profile = SpeedProfile.Standard) =>
         _capture.WaitForExplicitVisualChangeAsync(monitor, timeoutMs, clock, ct, baseline, profile);
 
     public void Dispose()

@@ -145,8 +145,8 @@ public sealed class SessionController : IDisposable
 
     public bool TurboMode
     {
-        get => _input.SpeedProfile != SpeedProfile.Balanced;
-        set => SpeedProfile = value ? (SpeedProfile == SpeedProfile.Hyper ? SpeedProfile.Hyper : SpeedProfile.Turbo) : SpeedProfile.Balanced;
+        get => _input.SpeedProfile == SpeedProfile.Hyperdrive;
+        set => SpeedProfile = value ? SpeedProfile.Hyperdrive : SpeedProfile.Standard;
     }
 
     public bool YieldOnMouseMove
@@ -304,7 +304,7 @@ public sealed class SessionController : IDisposable
 
         string ocrNote = _inspection.NativeOcrAvailable ? "OCR ready" : "OCR unavailable";
         Log("SYSTEM",
-            $"DeepLink v1.7 ready on Monitor {_selectedMonitorIndex} ({SpeedProfile} · {_inspection.UiaBackendName} · {ocrNote}" +
+            $"DeepLink v1.7.1 ready on Monitor {_selectedMonitorIndex} ({SpeedProfile} · {_inspection.UiaBackendName} · {ocrNote}" +
             $"{(ReadOnlyObserverMode ? " · Read-Only" : "")}). " +
             $"ESC hook: {(_hooks.EscInstalled ? "OK" : "OFF")}, Mouse takeover: {(_hooks.MouseInstalled && YieldOnMouseMove ? "ON" : "OFF")}.");
     }
@@ -1031,14 +1031,14 @@ public sealed class SessionController : IDisposable
         {
             int minWait = explicitSettle.HasValue
                 ? Math.Clamp(explicitSettle.Value, 20, 1500)
-                : (SpeedProfile == SpeedProfile.Hyper ? 25 : SpeedProfile == SpeedProfile.Turbo ? 45 : 80);
-            int defaultMax = SpeedProfile == SpeedProfile.Hyper ? 750 : SpeedProfile == SpeedProfile.Turbo ? 1100 : 1500;
+                : (SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 45);
+            int defaultMax = SpeedProfile == SpeedProfile.Hyperdrive ? 750 : 1100;
             int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? defaultMax, 200, 6000);
             await _inspection.WaitForVisualStabilityAsync(GetCurrentMonitor(), minWait, maxWait, ct, baseline, SpeedProfile);
         }
         else
         {
-            int settleMs = explicitSettle ?? (SpeedProfile == SpeedProfile.Hyper ? 25 : SpeedProfile == SpeedProfile.Turbo ? 55 : 95);
+            int settleMs = explicitSettle ?? (SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 55);
             if (settleMs > 0)
                 await _clock.DelayAsync(Math.Clamp(settleMs, 15, 4000), ct);
         }
@@ -1710,7 +1710,7 @@ public sealed class SessionController : IDisposable
         }
 
         // 2. Semantic window / element / text constraints (evaluated jointly on the same target scope)
-        int pollMs = SpeedProfile == SpeedProfile.Hyper ? 60 : 90;
+        int pollMs = SpeedProfile == SpeedProfile.Hyperdrive ? 60 : 90;
         using var dispScope = _inspection.ObservationBroker.SubscribeScoped(
             mon.Index,
             active => { if (active) _overlay.UpdateActionStatus($"Observing Mon {mon.Index}: {desc}"); });
@@ -2036,7 +2036,7 @@ public sealed class SessionController : IDisposable
                         return ObserverBlockedResponse();
 
                     _inspection.FocusWindow(matchedWin.Handle);
-                    await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 30 : 55, ct);
+                    await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 30 : 55, ct);
                 }
                 // If window was minimized, re-read its restored monitor instead of defaulting to Primary!
                 requestedMon = matchedWin.IsMinimized
@@ -2193,8 +2193,8 @@ public sealed class SessionController : IDisposable
 
         if (!skipWaitStable && GetBool(args, "wait_stable") == true)
         {
-            int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? (SpeedProfile == SpeedProfile.Hyper ? 800 : 1400), 200, 6000);
-            await _inspection.WaitForVisualStabilityAsync(mon, SpeedProfile == SpeedProfile.Hyper ? 25 : 60, maxWait, ct, baseline: null, SpeedProfile);
+            int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? (SpeedProfile == SpeedProfile.Hyperdrive ? 800 : 1400), 200, 6000);
+            await _inspection.WaitForVisualStabilityAsync(mon, SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 60, maxWait, ct, baseline: null, SpeedProfile);
         }
 
         bool tempHide = includeImage && !_overlay.IsAllExcludedFromCapture;
@@ -2624,7 +2624,7 @@ public sealed class SessionController : IDisposable
             await _input.ClickAsync(sx, sy, "left", 1, null, ct, fieldSize,
                 BuildPreMouseDownTargetRecheck(mon, expectedWindowHandle, null, sx, sy, desc));
             _overlay.ShowClickRipple(sx, sy, $"Focus {desc}");
-            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 15 : 28, ct);
+            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 15 : 28, ct);
             expectedWindowHandle = ResolveExpectedWindowHandleAtPoint(mon, sx, sy, expectedWindowHandle);
         }
 
@@ -2641,14 +2641,14 @@ public sealed class SessionController : IDisposable
             EnsureSideEffectAuthorized(requireWrite: true);
             VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "clearing field");
             await _input.PressKeysAsync("Ctrl+A", ct);
-            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 10 : 18, ct);
+            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 10 : 18, ct);
             EnsureSideEffectAuthorized(requireWrite: true);
             VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "deleting selection");
             await _input.PressKeysAsync("Backspace", ct);
-            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 10 : 18, ct);
+            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 10 : 18, ct);
         }
 
-        int pasteThreshold = SpeedProfile == SpeedProfile.Hyper ? 40 : 60;
+        int pasteThreshold = SpeedProfile == SpeedProfile.Hyperdrive ? 40 : 60;
         bool? explicitClip = GetBool(args, "use_clipboard");
         bool preferClipboard = explicitClip ?? (!isTerminal && !isRemote && text.Length > pasteThreshold);
 
@@ -2674,7 +2674,7 @@ public sealed class SessionController : IDisposable
 
         if (pressEnter)
         {
-            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 12 : 20, ct);
+            await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 12 : 20, ct);
             EnsureSideEffectAuthorized(requireWrite: true);
             VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "pressing Enter");
             await _input.PressKeysAsync("Enter", ct);
@@ -2806,7 +2806,7 @@ public sealed class SessionController : IDisposable
                 EnsureSideEffectAuthorized(requireWrite: true);
                 VerifyTypingFocusOrThrow(mon, expectedWindowHandle, targetSx, targetSy, "pasting via Ctrl+V");
                 await _input.PressKeysAsync("Ctrl+V", ct);
-                await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 28 : 45, ct);
+                await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 28 : 45, ct);
                 return true;
             }
             finally
@@ -2937,12 +2937,7 @@ public sealed class SessionController : IDisposable
         bool screenshotAfter = GetBool(args, "screenshot_after") ?? true;
         bool includeImage = GetBool(args, "include_image") ?? true;
         bool changesOnly = GetBool(args, "changes_only") ?? false;
-        int stepDelay = SpeedProfile switch
-        {
-            SpeedProfile.Hyper => 12,
-            SpeedProfile.Turbo => 22,
-            _ => 38
-        };
+        int stepDelay = SpeedProfile == SpeedProfile.Hyperdrive ? 12 : 22;
 
         var startMon = GetCurrentMonitor();
         SettleBaseline? baseline = screenshotAfter ? _inspection.CaptureSettleBaseline(startMon) : null;
@@ -3141,8 +3136,8 @@ public sealed class SessionController : IDisposable
                     {
                         await _inspection.WaitForVisualStabilityAsync(
                             GetCurrentMonitor(),
-                            minWaitMs: SpeedProfile == SpeedProfile.Hyper ? 45 : 70,
-                            maxWaitMs: SpeedProfile == SpeedProfile.Hyper ? 380 : 500,
+                            minWaitMs: SpeedProfile == SpeedProfile.Hyperdrive ? 45 : 70,
+                            maxWaitMs: SpeedProfile == SpeedProfile.Hyperdrive ? 380 : 500,
                             ct,
                             scrollBaseline,
                             SpeedProfile);
@@ -3166,14 +3161,14 @@ public sealed class SessionController : IDisposable
             bool waitStable = GetBool(args, "wait_stable") ?? true;
             if (waitStable)
             {
-                int minWait = SpeedProfile == SpeedProfile.Hyper ? 25 : SpeedProfile == SpeedProfile.Turbo ? 45 : 80;
-                int defaultMax = SpeedProfile == SpeedProfile.Hyper ? 750 : SpeedProfile == SpeedProfile.Turbo ? 1100 : 1500;
+                int minWait = SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 45;
+                int defaultMax = SpeedProfile == SpeedProfile.Hyperdrive ? 750 : 1100;
                 int maxWait = Math.Clamp(GetInt(args, "wait_stable_ms") ?? defaultMax, 200, 6000);
                 await _inspection.WaitForVisualStabilityAsync(GetCurrentMonitor(), minWait, maxWait, ct, baseline, SpeedProfile);
             }
             else
             {
-                await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyper ? 25 : 55, ct);
+                await _clock.DelayAsync(SpeedProfile == SpeedProfile.Hyperdrive ? 25 : 55, ct);
             }
 
             if (changesOnly && !includeImage)
@@ -3601,7 +3596,7 @@ public sealed class SessionController : IDisposable
         // 4. Immediate state recheck + coalesced event/polling wait within timeout_ms (NEVER re-clicking!)
         long startMs = _clock.ElapsedMs;
         long deadlineMs = startMs + timeoutMs;
-        int pollMs = SpeedProfile == SpeedProfile.Hyper ? 40 : 65;
+        int pollMs = SpeedProfile == SpeedProfile.Hyperdrive ? 40 : 65;
         string lastObservedState = targetEl.ToggleState ?? (targetEl.IsSelected?.ToString() ?? "unknown");
 
         while (true)
@@ -3951,7 +3946,7 @@ public sealed class SessionController : IDisposable
         int timeoutMs = Math.Clamp(GetInt(exp, "timeout_ms") ?? 1500, 100, 20000);
         long startMs = _clock.ElapsedMs;
         long deadlineMs = startMs + timeoutMs;
-        int pollMs = SpeedProfile == SpeedProfile.Hyper ? 45 : 70;
+        int pollMs = SpeedProfile == SpeedProfile.Hyperdrive ? 45 : 70;
         string lastReason = "postcondition not yet met";
 
         string? expWindowTitle = GetString(exp, "window_title");

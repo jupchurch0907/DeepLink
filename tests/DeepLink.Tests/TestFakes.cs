@@ -139,7 +139,7 @@ public sealed class FakeDesktopInputProvider : IDesktopInputProvider
     private string _clipboardText = string.Empty;
     private uint _clipboardSequence = 1;
     public bool SmoothCursorGlide { get; set; } = true;
-    public SpeedProfile SpeedProfile { get; set; } = SpeedProfile.Hyper;
+    public SpeedProfile SpeedProfile { get; set; } = SpeedProfile.Hyperdrive;
     public Func<bool>? IsStopSignaled { get; set; }
 
     public string ClipboardText
@@ -351,7 +351,7 @@ public sealed class InMemorySettingsStore : ISettingsStore
     {
         Settings = settings ?? new AppSettings
         {
-            SpeedProfileName = nameof(SpeedProfile.Hyper),
+            SpeedProfileName = nameof(SpeedProfile.Hyperdrive),
             TurboMode = true,
             RestrictToFramedMonitor = true,
             EnableNativeOcr = true,
@@ -524,7 +524,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         return false;
     }
 
-    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Turbo, int startingElementId = 1)
+    public ScreenCaptureResult CaptureUiOnly(MonitorInfoDto monitor, int targetWidth = 1280, SpeedProfile profile = SpeedProfile.Standard, int startingElementId = 1)
     {
         OnBeforeLiveQuery?.Invoke();
         int targetW = monitor.Width > targetWidth ? targetWidth : monitor.Width;
@@ -615,7 +615,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
 
     public (string ImageBase64, string SavedPath, int Width, int Height, List<WindowInfoDto> AllWindows) CaptureAllMonitorsOverview(
         List<MonitorInfoDto> monitors,
-        SpeedProfile profile = SpeedProfile.Turbo)
+        SpeedProfile profile = SpeedProfile.Standard)
     {
         foreach (var m in monitors)
             CpuReadbackBytes += (long)m.Width * m.Height * 4;
@@ -628,7 +628,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         bool includeUiTree = true,
         bool includeImage = true,
         bool fullResolution = false,
-        SpeedProfile profile = SpeedProfile.Turbo,
+        SpeedProfile profile = SpeedProfile.Standard,
         bool? showGrid = null,
         bool? runOcr = null,
         bool enableAutoOcr = true,
@@ -738,7 +738,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         int maxWaitMs,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo)
+        SpeedProfile profile = SpeedProfile.Standard)
     {
         long start = _clock.ElapsedMs;
         byte[] baseThumb = baseline?.ThumbRgb ?? MakeSyntheticThumb(VisualRevision);
@@ -753,7 +753,7 @@ public sealed class FakeDesktopInspectionProvider : IDesktopInspectionProvider
         IMonotonicClock clock,
         CancellationToken ct,
         SettleBaseline? baseline = null,
-        SpeedProfile profile = SpeedProfile.Turbo)
+        SpeedProfile profile = SpeedProfile.Standard)
     {
         return ScreenCaptureService.WaitForExplicitVisualChangeCoreAsync(
             monitor,
