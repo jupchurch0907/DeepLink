@@ -83,7 +83,7 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel Orientation="Vertical">
-                <TextBlock Text="✦ DeepLink v1.6"
+                <TextBlock Text="✦ DeepLink v1.7"
                            FontSize="20"
                            FontWeight="Bold"
                            Foreground="#F8FAFC" />
@@ -183,7 +183,7 @@
                               SelectionChanged="SpeedProfileCombo_SelectionChanged">
                         <ComboBoxItem Content="Balanced (smooth visual)" Tag="Balanced" />
                         <ComboBoxItem Content="Turbo (fast &amp; crisp)" Tag="Turbo" />
-                        <ComboBoxItem Content="Hyper (Skydive speed)" Tag="Hyper" />
+                        <ComboBoxItem Content="Hyper (Max native speed)" Tag="Hyper" />
                     </ComboBox>
 
                     <TextBlock Grid.Column="2"

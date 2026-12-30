@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows.Automation;
 using GeminiDesktop.Models;
 using GeminiDesktop.Native;
@@ -60,6 +61,63 @@ public sealed class UiAutomationService : IDisposable
     public UiAutomationService(MonitorManager monitors)
     {
         _monitors = monitors;
+    }
+
+    /// <summary>
+    /// Subscribes to out-of-context UIA/WinEvent state, value, name, focus, and foreground changes
+    /// with a short lock-free coalescing callback that unhooks deterministically on Dispose().
+    /// </summary>
+    public CoalescedChangeSubscription SubscribeUiaChanges(MonitorInfoDto monitor, long? windowHandle = null)
+    {
+        uint targetPid = 0;
+        if (windowHandle.HasValue && windowHandle.Value != 0)
+        {
+            Win32.GetWindowThreadProcessId(new IntPtr(windowHandle.Value), out targetPid);
+        }
+
+        CoalescedChangeSubscription? sub = null;
+        IntPtr hookObj = IntPtr.Zero;
+        IntPtr hookFg = IntPtr.Zero;
+
+        Win32.WinEventDelegate callback = (_, _, hwnd, _, _, _, _) =>
+        {
+            if (windowHandle.HasValue && windowHandle.Value != 0 && hwnd != IntPtr.Zero && hwnd.ToInt64() != windowHandle.Value)
+            {
+                // Still wake on child HWNDs or new dialog popups in the target process
+            }
+            sub?.SignalFromCallback();
+        };
+
+        // Pin delegate lifetime inside the unsubscribe closure so GC never collects it while hooked
+        GCHandle pin = GCHandle.Alloc(callback);
+        sub = new CoalescedChangeSubscription(() =>
+        {
+            if (hookObj != IntPtr.Zero)
+            {
+                try { Win32.UnhookWinEvent(hookObj); } catch { }
+                hookObj = IntPtr.Zero;
+            }
+            if (hookFg != IntPtr.Zero)
+            {
+                try { Win32.UnhookWinEvent(hookFg); } catch { }
+                hookFg = IntPtr.Zero;
+            }
+            if (pin.IsAllocated)
+                pin.Free();
+        });
+
+        try
+        {
+            uint flags = Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS;
+            hookObj = Win32.SetWinEventHook(Win32.EVENT_OBJECT_SHOW, Win32.EVENT_OBJECT_VALUECHANGE, IntPtr.Zero, callback, targetPid, 0, flags);
+            hookFg = Win32.SetWinEventHook(Win32.EVENT_SYSTEM_FOREGROUND, Win32.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, callback, 0, 0, flags);
+        }
+        catch
+        {
+            // Bounded polling fallback still operates cleanly if hook registration is restricted
+        }
+
+        return sub;
     }
 
     public List<WindowInfoDto> ListWindows(int? filterMonitorIndex = null)
@@ -270,7 +328,8 @@ public sealed class UiAutomationService : IDisposable
         List<WindowInfoDto>? prelistedMonitorWindows = null,
         int maxElements = 80,
         int timeoutMs = 420,
-        bool shallowOnly = false)
+        bool shallowOnly = false,
+        int startingElementId = 1)
     {
         var result = new List<UiElementInfo>(maxElements);
         var sw = Stopwatch.StartNew();
@@ -285,7 +344,7 @@ public sealed class UiAutomationService : IDisposable
 
         var seenCenters = new HashSet<(int, int)>();
         var occluderRects = new List<Win32.RECT>();
-        int nextId = 1;
+        int nextId = Math.Max(1, startingElementId);
 
         int clipLeft = monitor.X + cropMonitorX;
         int clipTop = monitor.Y + cropMonitorY;
@@ -543,6 +602,7 @@ public sealed class UiAutomationService : IDisposable
                                     output.Add(new UiElementInfo
                                     {
                                         Id = nextId++,
+                                        WindowHandle = hwnd.ToInt64(),
                                         ControlType = CleanControlTypeName(ct),
                                         Name = name.Length > 80 ? name[..80] + "…" : name,
                                         Value = val != null && val.Length > 80 ? val[..80] + "…" : val,

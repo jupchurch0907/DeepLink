@@ -9,10 +9,12 @@ namespace GeminiDesktop.Host;
 public sealed class NamedPipeServer : IDisposable
 {
     private readonly SessionController _controller;
+    private readonly string _pipeName;
     private readonly CancellationTokenSource _cts = new();
     private Task? _listenTask;
 
     public static string PipeName => $"GeminiDesktop.IPC.v1.{SanitizeUser(Environment.UserName)}";
+    public string ActivePipeName => _pipeName;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -20,9 +22,10 @@ public sealed class NamedPipeServer : IDisposable
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
-    public NamedPipeServer(SessionController controller)
+    public NamedPipeServer(SessionController controller, string? customPipeName = null)
     {
         _controller = controller;
+        _pipeName = string.IsNullOrWhiteSpace(customPipeName) ? PipeName : customPipeName;
     }
 
     public void Start()
@@ -38,7 +41,7 @@ public sealed class NamedPipeServer : IDisposable
             try
             {
                 pipe = new NamedPipeServerStream(
-                    PipeName,
+                    _pipeName,
                     PipeDirection.InOut,
                     NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte,
@@ -65,51 +68,70 @@ public sealed class NamedPipeServer : IDisposable
 
     private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken ct)
     {
+        string? boundSessionClientId = null;
         using (pipe)
         using (var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true))
         using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true })
         {
-            while (pipe.IsConnected && !ct.IsCancellationRequested)
+            try
             {
-                string? line;
-                try
+                while (pipe.IsConnected && !ct.IsCancellationRequested)
                 {
-                    line = await reader.ReadLineAsync(ct);
-                }
-                catch
-                {
-                    break;
-                }
-
-                if (line == null) break;
-                if (string.IsNullOrWhiteSpace(line)) continue;
-
-                IpcResponse resp;
-                try
-                {
-                    var req = JsonSerializer.Deserialize<IpcRequest>(line, JsonOpts);
-                    if (req == null)
+                    string? line;
+                    try
                     {
-                        resp = new IpcResponse { Ok = false, Error = "Invalid IPC payload." };
+                        line = await reader.ReadLineAsync(ct);
                     }
-                    else
+                    catch
                     {
-                        resp = await _controller.HandleCommandAsync(req);
+                        break;
+                    }
+
+                    if (line == null) break;
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    IpcResponse resp;
+                    try
+                    {
+                        var req = JsonSerializer.Deserialize<IpcRequest>(line, JsonOpts);
+                        if (req == null)
+                        {
+                            resp = new IpcResponse { Ok = false, Error = "Invalid IPC payload." };
+                        }
+                        else
+                        {
+                            string cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+                            bool isControlOnly = cmd is "hello" or "ping" or "cancel_request" or "query_request" or "client_disconnect";
+                            if (!isControlOnly && boundSessionClientId == null && !string.IsNullOrWhiteSpace(req.ClientId))
+                            {
+                                boundSessionClientId = req.ClientId;
+                                _controller.RegisterClientStream(boundSessionClientId);
+                            }
+
+                            resp = await _controller.HandleCommandAsync(req);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        resp = new IpcResponse { Ok = false, Error = ex.Message };
+                    }
+
+                    try
+                    {
+                        string json = JsonSerializer.Serialize(resp, JsonOpts);
+                        await writer.WriteLineAsync(json);
+                    }
+                    catch
+                    {
+                        break;
                     }
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                if (!string.IsNullOrWhiteSpace(boundSessionClientId))
                 {
-                    resp = new IpcResponse { Ok = false, Error = ex.Message };
-                }
-
-                try
-                {
-                    string json = JsonSerializer.Serialize(resp, JsonOpts);
-                    await writer.WriteLineAsync(json);
-                }
-                catch
-                {
-                    break;
+                    _controller.UnregisterClientStream(boundSessionClientId);
                 }
             }
         }

@@ -70,7 +70,7 @@ internal static class Program
 
         try
         {
-            Out("=== DeepLink v1.6 (Layer 1.5) Live Benchmark ===");
+            Out("=== DeepLink v1.7 Live Benchmark ===");
             var mm = new MonitorManager();
             var mons = mm.GetMonitors();
             var mon = mm.GetPrimaryMonitor();

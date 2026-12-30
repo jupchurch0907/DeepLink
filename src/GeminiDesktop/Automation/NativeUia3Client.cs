@@ -237,6 +237,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
             // Tracks center-bucket indices within THIS window only so higher Z-order windows are never
             // overwritten, while stacked same-window layers (modals/tabs/carousels) and nested inner controls win cleanly.
             var windowBuckets = new Dictionary<(int, int), int>();
+            long winHandle = hwnd.ToInt64();
 
             bool useFlatSingleIpc = !shallowOnly &&
                                     _interactiveCondition != IntPtr.Zero &&
@@ -259,7 +260,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
                                 try
                                 {
                                     TryAddCachedElement(
-                                        elem, clipLeft, clipTop, clipRight, clipBottom,
+                                        elem, winHandle, clipLeft, clipTop, clipRight, clipBottom,
                                         scaleX, scaleY, occluderRects, seenCenters, windowBuckets, output, ref nextId);
                                 }
                                 finally
@@ -279,7 +280,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
 
             // Fast time-bounded UIA3 BFS (used for Chromium/Electron & shallow remote canvas scans)
             WalkBreadthFirstUia3(
-                root, sw, timeoutMs, maxElements,
+                root, winHandle, sw, timeoutMs, maxElements,
                 maxDepth: shallowOnly ? 3 : 12,
                 maxContainers: shallowOnly ? 35 : 150,
                 clipLeft, clipTop, clipRight, clipBottom,
@@ -306,6 +307,35 @@ public sealed unsafe class NativeUia3Client : IDisposable
 
         try
         {
+            int elemCt = 0;
+            if (_flatCacheRequest != IntPtr.Zero &&
+                ElemBuildUpdatedCache(elem, _flatCacheRequest, out IntPtr cached) >= 0 &&
+                cached != IntPtr.Zero)
+            {
+                try
+                {
+                    if (ElemGetCachedControlType(cached, out int rCt) >= 0)
+                        elemCt = rCt;
+                }
+                finally { ComRelease(ref cached); }
+            }
+
+            // Prefer TogglePattern on CheckBox / toggle controls so direct_uia toggles deterministically
+            if (elemCt == UIA_CheckBoxControlTypeId &&
+                ElemGetCurrentPatternAs(elem, UIA_TogglePatternId, IID_IUIAutomationTogglePattern, out IntPtr chkTog) >= 0 &&
+                chkTog != IntPtr.Zero)
+            {
+                try
+                {
+                    if (TogglePatternToggle(chkTog) >= 0)
+                    {
+                        patternUsed = "Toggle";
+                        return true;
+                    }
+                }
+                finally { ComRelease(ref chkTog); }
+            }
+
             if (ElemGetCurrentPatternAs(elem, UIA_InvokePatternId, IID_IUIAutomationInvokePattern, out IntPtr inv) >= 0 && inv != IntPtr.Zero)
             {
                 try
@@ -410,6 +440,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
 
     private void WalkBreadthFirstUia3(
         IntPtr root,
+        long windowHandle,
         Stopwatch sw,
         int timeoutMs,
         int maxElements,
@@ -482,7 +513,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
                             if (InteractiveSet.Contains(ct))
                             {
                                 TryAddCachedElement(
-                                    child, clipLeft, clipTop, clipRight, clipBottom,
+                                    child, windowHandle, clipLeft, clipTop, clipRight, clipBottom,
                                     scaleX, scaleY, occluderRects, seenCenters, windowBuckets, output, ref nextId, preReadCt: ct, preReadRect: rect);
                             }
 
@@ -519,6 +550,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
 
     private static void TryAddCachedElement(
         IntPtr elem,
+        long windowHandle,
         int clipLeft,
         int clipTop,
         int clipRight,
@@ -669,6 +701,7 @@ public sealed unsafe class NativeUia3Client : IDisposable
         var info = new UiElementInfo
         {
             Id = replaceIndex >= 0 ? output[replaceIndex].Id : nextId++,
+            WindowHandle = windowHandle,
             ControlType = controlTypeName,
             Name = name.Length > 80 ? name[..80] + "…" : name,
             Value = val != null && val.Length > 80 ? val[..80] + "…" : val,

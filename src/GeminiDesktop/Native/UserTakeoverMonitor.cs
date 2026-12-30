@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace GeminiDesktop.Native;
 
 /// <summary>
-/// Skydive-style physical mouse takeover monitor: installs a lightweight WH_MOUSE_LL hook
+/// Zero-grace physical mouse takeover monitor: installs a lightweight WH_MOUSE_LL hook
 /// that ignores all injected events from DeepLink's SendInput calls and yields control cleanly
 /// if the user physically moves their mouse (past a jitter threshold) or clicks a physical button
 /// while DeepLink is actively executing an input action.
@@ -14,6 +14,7 @@ public sealed class UserTakeoverMonitor : IDisposable
     private IntPtr _hookId = IntPtr.Zero;
     private readonly Win32.LowLevelMouseProc _proc;
     private readonly Action<string> _onUserTakeover;
+    private readonly Action<string>? _onSyncStopSignal;
     private volatile bool _armed;
     private volatile bool _enabled = true;
     private bool _disposed;
@@ -25,7 +26,6 @@ public sealed class UserTakeoverMonitor : IDisposable
     private long _lastTriggerMs;
 
     private const int MoveThresholdPx = 36;
-    private const int GraceAfterArmMs = 180;
 
     public bool IsInstalled => _hookId != IntPtr.Zero;
 
@@ -55,9 +55,10 @@ public sealed class UserTakeoverMonitor : IDisposable
         }
     }
 
-    public UserTakeoverMonitor(Action<string> onUserTakeover)
+    public UserTakeoverMonitor(Action<string> onUserTakeover, Action<string>? onSyncStopSignal = null)
     {
         _onUserTakeover = onUserTakeover ?? throw new ArgumentNullException(nameof(onUserTakeover));
+        _onSyncStopSignal = onSyncStopSignal;
         _proc = HookCallback;
     }
 
@@ -82,59 +83,78 @@ public sealed class UserTakeoverMonitor : IDisposable
         _hasAnchor = true;
     }
 
+    public bool ProcessMouseEvent(int msg, int ptX, int ptY, uint flags, long nowMs)
+    {
+        if (!_armed || !_enabled) return false;
+        bool isInjected = (flags & (Win32.LLMHF_INJECTED | Win32.LLMHF_LOWER_IL_INJECTED)) != 0;
+
+        if (!isInjected)
+        {
+            // Honor physical mouse clicks from the very first instant (0ms)!
+            if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_MBUTTONDOWN)
+            {
+                Trigger("User clicked physical mouse", nowMs);
+                return true;
+            }
+
+            // Apply jitter filtering ONLY to physical pointer movement
+            if (msg == Win32.WM_MOUSEMOVE)
+            {
+                if (!_hasAnchor)
+                {
+                    _anchorX = ptX;
+                    _anchorY = ptY;
+                    _hasAnchor = true;
+                }
+                else
+                {
+                    int dx = ptX - _anchorX;
+                    int dy = ptY - _anchorY;
+                    if (dx * dx + dy * dy >= MoveThresholdPx * MoveThresholdPx)
+                    {
+                        Trigger("User moved physical mouse", nowMs);
+                        return true;
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Keep anchor synced to DeepLink's own synthetic pointer moves
+            _anchorX = ptX;
+            _anchorY = ptY;
+            _hasAnchor = true;
+        }
+        return false;
+    }
+
+    public void ArmForTest(int initialX, int initialY, long armTimeMs)
+    {
+        _armed = true;
+        _anchorX = initialX;
+        _anchorY = initialY;
+        _hasAnchor = true;
+        _anchorTimeMs = armTimeMs;
+        _lastTriggerMs = -10_000;
+    }
+
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && _armed && _enabled)
         {
             var ms = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
-            bool isInjected = (ms.flags & (Win32.LLMHF_INJECTED | Win32.LLMHF_LOWER_IL_INJECTED)) != 0;
-
-            if (!isInjected)
-            {
-                long now = Environment.TickCount64;
-                if (now - _anchorTimeMs >= GraceAfterArmMs && now - _lastTriggerMs > 600)
-                {
-                    int msg = wParam.ToInt32();
-                    if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_MBUTTONDOWN)
-                    {
-                        Trigger("User clicked physical mouse");
-                    }
-                    else if (msg == Win32.WM_MOUSEMOVE)
-                    {
-                        if (!_hasAnchor)
-                        {
-                            _anchorX = ms.pt.X;
-                            _anchorY = ms.pt.Y;
-                            _hasAnchor = true;
-                        }
-                        else
-                        {
-                            int dx = ms.pt.X - _anchorX;
-                            int dy = ms.pt.Y - _anchorY;
-                            if (dx * dx + dy * dy >= MoveThresholdPx * MoveThresholdPx)
-                            {
-                                Trigger("User moved physical mouse");
-                            }
-                        }
-                    }
-                }
-            }
-            else
-            {
-                // Keep anchor synced to DeepLink's own synthetic pointer moves
-                _anchorX = ms.pt.X;
-                _anchorY = ms.pt.Y;
-                _hasAnchor = true;
-            }
+            ProcessMouseEvent(wParam.ToInt32(), ms.pt.X, ms.pt.Y, ms.flags, Environment.TickCount64);
         }
 
         return Win32.CallNextHookEx(_hookId, nCode, wParam, lParam);
     }
 
-    private void Trigger(string reason)
+    private void Trigger(string reason, long nowMs)
     {
         _armed = false;
-        _lastTriggerMs = Environment.TickCount64;
+        _lastTriggerMs = nowMs;
+        // Set stop flag synchronously on hook thread before scheduling cleanup off-hook
+        _onSyncStopSignal?.Invoke("takeover");
         ThreadPool.QueueUserWorkItem(_ => _onUserTakeover(reason));
     }
 

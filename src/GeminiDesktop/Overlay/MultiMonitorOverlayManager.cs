@@ -1,3 +1,4 @@
+using GeminiDesktop.Host;
 using GeminiDesktop.Models;
 using Wpf = System.Windows;
 
@@ -8,7 +9,7 @@ namespace GeminiDesktop.Overlay;
 /// Supports lighting up ALL monitors simultaneously during multi-monitor scans and smoothly
 /// fading out non-target monitors the moment DeepLink narrows down to a single display.
 /// </summary>
-public sealed class MultiMonitorOverlayManager : IDisposable
+public sealed class MultiMonitorOverlayManager : IOverlayFeedback
 {
     private readonly FrameOverlayWindow _primaryOverlay;
     private readonly Dictionary<int, FrameOverlayWindow> _secondaryOverlays = new();

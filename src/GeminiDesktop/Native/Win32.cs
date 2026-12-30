@@ -40,6 +40,7 @@ public static class Win32
     public const int WM_RBUTTONDOWN = 0x0204;
     public const int WM_MBUTTONDOWN = 0x0207;
     public const uint VK_ESCAPE = 0x1B;
+    public const uint LLKHF_LOWER_IL_INJECTED = 0x00000002;
     public const uint LLKHF_INJECTED = 0x00000010;
     public const uint LLMHF_INJECTED = 0x00000001;
     public const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
@@ -110,6 +111,23 @@ public static class Win32
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+    public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    public const uint EVENT_OBJECT_SHOW = 0x8002;
+    public const uint EVENT_OBJECT_FOCUS = 0x8005;
+    public const uint EVENT_OBJECT_STATECHANGE = 0x800A;
+    public const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
+    public const uint EVENT_OBJECT_VALUECHANGE = 0x800E;
+    public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
     private static readonly ConcurrentDictionary<uint, (string Name, bool Elevated, long TickMs)> ProcessCache = new();
     public static readonly bool CurrentProcessIsElevated = CheckCurrentProcessElevated();
@@ -256,6 +274,9 @@ public static class Win32
 
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();

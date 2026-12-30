@@ -13,14 +13,29 @@ namespace GeminiDesktop.Automation;
 /// Provides ~3-10ms frame capture and sub-millisecond hardware dirty-rect polling for instant
 /// visual settle detection, with transparent fallback to GDI on unsupported/HDR/RDP outputs.
 /// </summary>
+public interface IDxgiLowLevelAdapter
+{
+    bool TryInitialize(MonitorInfoDto monitor, out IntPtr device, out IntPtr context, out IntPtr duplication, out int width, out int height, out int cooldownMs);
+    int AcquireNextFrame(IntPtr duplication, uint timeoutMs, out long lastPresentTime, out uint accumulatedFrames, out uint metadataBytes, out IntPtr resource);
+    (long AreaPx, int Count, Win32.RECT UnionRect) ReadDirtyRects(IntPtr duplication, uint metadataBytes, int fullWidth, int fullHeight);
+    bool CopyToGpuOwnedTexture(IntPtr device, IntPtr context, IntPtr srcResource, ref IntPtr gpuOwnedTexture, int expectedW, int expectedH);
+    bool ReadbackTextureToCpu(IntPtr device, IntPtr context, IntPtr srcTexture, ref IntPtr stagingTexture, int width, int height, ref byte[]? dstBgra, out long bytesCopied);
+    int ReleaseFrame(IntPtr duplication);
+    void ReleaseComObject(ref IntPtr ptr);
+}
+
 public sealed unsafe class DxgiDesktopDuplicator : IDisposable
 {
+    public const int DXGI_ERROR_WAIT_TIMEOUT_CODE = unchecked((int)0x887A0027);
+    public const int DXGI_ERROR_ACCESS_LOST_CODE = unchecked((int)0x887A0026);
+
     private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
     private const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
     private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
     private const int DXGI_ERROR_UNSUPPORTED = unchecked((int)0x887A0004);
     private const uint D3D11_SDK_VERSION = 7;
     private const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
+    private const uint D3D11_USAGE_DEFAULT = 0;
     private const uint D3D11_USAGE_STAGING = 3;
     private const uint D3D11_CPU_ACCESS_READ = 0x20000;
     private const uint D3D11_MAP_READ = 1;
@@ -32,7 +47,16 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
     private static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
     private readonly ConcurrentDictionary<string, MonitorSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly IDxgiLowLevelAdapter? _customAdapter;
+    private long _totalCpuReadbackBytes;
     private bool _disposed;
+
+    public long TotalCpuReadbackBytes => Interlocked.Read(ref _totalCpuReadbackBytes);
+
+    public DxgiDesktopDuplicator(IDxgiLowLevelAdapter? customAdapter = null)
+    {
+        _customAdapter = customAdapter;
+    }
 
     [DllImport("dxgi.dll")]
     private static extern int CreateDXGIFactory1(in Guid riid, out IntPtr ppFactory);
@@ -108,26 +132,56 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
     {
         public readonly object Sync = new();
         public readonly string DeviceName;
+        public readonly IDxgiLowLevelAdapter? CustomAdapter;
         public IntPtr Device;
         public IntPtr Context;
         public IntPtr Duplication;
+        public IntPtr GpuOwnedTexture;
         public IntPtr StagingTexture;
         public int Width;
         public int Height;
         public byte[]? CachedBgra;
+        public bool HasGpuOwnedFrame;
+        public bool CpuCacheUpToDate;
         public bool HasValidFrame;
+        public Win32.RECT LastDirtyUnion;
         public long LastPresentTime;
         public long CooldownUntilMs;
 
-        public MonitorSession(string deviceName) => DeviceName = deviceName;
+        public MonitorSession(string deviceName, IDxgiLowLevelAdapter? customAdapter)
+        {
+            DeviceName = deviceName;
+            CustomAdapter = customAdapter;
+        }
+
+        public void InvalidateCache()
+        {
+            HasGpuOwnedFrame = false;
+            CpuCacheUpToDate = false;
+            HasValidFrame = false;
+            CachedBgra = null;
+            LastPresentTime = 0;
+        }
 
         public void ReleaseResources()
         {
-            ComRelease(ref StagingTexture);
-            ComRelease(ref Duplication);
-            ComRelease(ref Context);
-            ComRelease(ref Device);
-            HasValidFrame = false;
+            if (CustomAdapter != null)
+            {
+                CustomAdapter.ReleaseComObject(ref GpuOwnedTexture);
+                CustomAdapter.ReleaseComObject(ref StagingTexture);
+                CustomAdapter.ReleaseComObject(ref Duplication);
+                CustomAdapter.ReleaseComObject(ref Context);
+                CustomAdapter.ReleaseComObject(ref Device);
+            }
+            else
+            {
+                ComRelease(ref GpuOwnedTexture);
+                ComRelease(ref StagingTexture);
+                ComRelease(ref Duplication);
+                ComRelease(ref Context);
+                ComRelease(ref Device);
+            }
+            InvalidateCache();
             Width = 0;
             Height = 0;
         }
@@ -137,40 +191,66 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
             lock (Sync)
             {
                 ReleaseResources();
-                CachedBgra = null;
             }
         }
     }
 
+    public bool TryPollDirtyRects(
+        MonitorInfoDto monitor,
+        int waitTimeoutMs,
+        out long dirtyAreaPx,
+        out int dirtyRectCount,
+        out bool frameUpdated) =>
+        TryPollDirtyRects(monitor, waitTimeoutMs, out dirtyAreaPx, out dirtyRectCount, out frameUpdated, out _);
+
     /// <summary>
-    /// Polls DXGI hardware dirty rects without copying any GPU frame to CPU memory (~0.3-1.5ms).
-    /// Returns false if DXGI is unavailable on this monitor so caller can fall back to GDI.
+    /// Polls DXGI hardware dirty rects and retains an owned GPU copy WITHOUT reading back to CPU memory (~0.3-1.2ms, 0 CPU bytes).
+    /// Invalidates cached state immediately on any texture copy failure so stale pixels are never served.
     /// </summary>
     public bool TryPollDirtyRects(
         MonitorInfoDto monitor,
         int waitTimeoutMs,
         out long dirtyAreaPx,
         out int dirtyRectCount,
-        out bool frameUpdated)
+        out bool frameUpdated,
+        out Win32.RECT dirtyUnionRect)
     {
         dirtyAreaPx = 0;
         dirtyRectCount = 0;
         frameUpdated = false;
+        dirtyUnionRect = default;
 
         if (_disposed || string.IsNullOrWhiteSpace(monitor.DeviceName))
             return false;
 
-        var session = _sessions.GetOrAdd(monitor.DeviceName, d => new MonitorSession(d));
+        var session = _sessions.GetOrAdd(monitor.DeviceName, d => new MonitorSession(d, _customAdapter));
         lock (session.Sync)
         {
             if (!EnsureInitialized(session, monitor))
                 return false;
 
-            int hr = DuplAcquireNextFrame(session.Duplication, (uint)Math.Clamp(waitTimeoutMs, 0, 250), out var info, out IntPtr resource);
-            if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+            long lastPresentTime;
+            uint accumFrames;
+            uint metadataBytes;
+            IntPtr resource;
+            int hr;
+
+            if (_customAdapter != null)
             {
-                return true; // DXGI healthy, simply zero new frames during timeout
+                hr = _customAdapter.AcquireNextFrame(
+                    session.Duplication, (uint)Math.Clamp(waitTimeoutMs, 0, 250),
+                    out lastPresentTime, out accumFrames, out metadataBytes, out resource);
             }
+            else
+            {
+                hr = DuplAcquireNextFrame(session.Duplication, (uint)Math.Clamp(waitTimeoutMs, 0, 250), out var info, out resource);
+                lastPresentTime = info.LastPresentTime;
+                accumFrames = info.AccumulatedFrames;
+                metadataBytes = info.TotalMetadataBufferSize;
+            }
+
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                return true;
 
             if (hr == DXGI_ERROR_ACCESS_LOST || hr < 0)
             {
@@ -178,42 +258,70 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
                 return false;
             }
 
+            bool frameAcquired = true;
+            bool releaseResourcesAfter = false;
             try
             {
-                if (info.LastPresentTime != 0 || info.AccumulatedFrames > 0)
+                if (lastPresentTime != 0 || accumFrames > 0)
                 {
                     frameUpdated = true;
-                    session.LastPresentTime = info.LastPresentTime;
+                    session.LastPresentTime = lastPresentTime != 0 ? lastPresentTime : 1;
 
-                    if (info.TotalMetadataBufferSize > 0)
+                    if (metadataBytes > 0)
                     {
-                        var (area, count) = ReadDirtyRectArea(session.Duplication, info.TotalMetadataBufferSize);
+                        var (area, count, unionRect) = _customAdapter != null
+                            ? _customAdapter.ReadDirtyRects(session.Duplication, metadataBytes, session.Width, session.Height)
+                            : ReadDirtyRectArea(session.Duplication, metadataBytes, session.Width, session.Height);
                         dirtyAreaPx = area;
                         dirtyRectCount = count;
+                        dirtyUnionRect = unionRect;
                     }
-                    else if (info.AccumulatedFrames > 0)
+                    else
                     {
                         dirtyAreaPx = (long)session.Width * session.Height;
                         dirtyRectCount = 1;
+                        dirtyUnionRect = new Win32.RECT { Left = 0, Top = 0, Right = session.Width, Bottom = session.Height };
                     }
+                    session.LastDirtyUnion = dirtyUnionRect;
 
-                    // Keep our cached CPU copy fresh whenever a visual frame actually arrives
-                    // so the subsequent CaptureRegion call completes in ~1-2ms with zero re-acquire!
-                    CopyResourceToCache(session, resource);
+                    // Retain on GPU only (defer CPU readback until pixels are actually requested!)
+                    bool gpuCopied = _customAdapter != null
+                        ? _customAdapter.CopyToGpuOwnedTexture(session.Device, session.Context, resource, ref session.GpuOwnedTexture, session.Width, session.Height)
+                        : CopyResourceToGpuOwnedTexture(session, resource);
+
+                    if (gpuCopied)
+                    {
+                        session.HasGpuOwnedFrame = true;
+                        session.CpuCacheUpToDate = false;
+                    }
+                    else
+                    {
+                        // P6.1: Invalidate cache immediately on copy failure!
+                        session.InvalidateCache();
+                        releaseResourcesAfter = true;
+                        return false;
+                    }
                 }
                 return true;
             }
             finally
             {
-                ComRelease(ref resource);
-                _ = DuplReleaseFrame(session.Duplication);
+                ReleaseResourceHelper(ref resource);
+                if (frameAcquired && session.Duplication != IntPtr.Zero)
+                {
+                    _ = ReleaseFrameHelper(session.Duplication);
+                    frameAcquired = false;
+                }
+                if (releaseResourcesAfter)
+                    session.ReleaseResources();
             }
         }
     }
 
     /// <summary>
-    /// Captures the full monitor or a monitor-relative crop into a 24bpp/32bpp Bitmap using DXGI.
-    /// Returns false on HDR, rotated, or unsupported outputs so the caller seamlessly uses GDI.
+    /// Captures the full monitor or a monitor-relative crop into a 32bpp Bitmap using DXGI.
+    /// Releases every acquired frame strictly once while the duplication interface is still valid,
+    /// performs deferred CPU readback only when needed, and invalidates/falls back cleanly on map failure.
     /// </summary>
     public bool TryCaptureCrop(
         MonitorInfoDto monitor,
@@ -227,21 +335,35 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
         if (_disposed || string.IsNullOrWhiteSpace(monitor.DeviceName))
             return false;
 
-        var session = _sessions.GetOrAdd(monitor.DeviceName, d => new MonitorSession(d));
+        var session = _sessions.GetOrAdd(monitor.DeviceName, d => new MonitorSession(d, _customAdapter));
         lock (session.Sync)
         {
             if (!EnsureInitialized(session, monitor))
                 return false;
 
-            // Drain any pending frames quickly (at most 2 passes) so we always capture the latest present
-            int maxWait = session.HasValidFrame ? 8 : 90;
+            int maxWait = session.HasGpuOwnedFrame ? 8 : 90;
             for (int pass = 0; pass < 2; pass++)
             {
-                int hr = DuplAcquireNextFrame(session.Duplication, (uint)(pass == 0 ? maxWait : 0), out var info, out IntPtr resource);
-                if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                long lastPresentTime;
+                uint accumFrames;
+                IntPtr resource;
+                int hr;
+
+                if (_customAdapter != null)
                 {
-                    break;
+                    hr = _customAdapter.AcquireNextFrame(
+                        session.Duplication, (uint)(pass == 0 ? maxWait : 0),
+                        out lastPresentTime, out accumFrames, out _, out resource);
                 }
+                else
+                {
+                    hr = DuplAcquireNextFrame(session.Duplication, (uint)(pass == 0 ? maxWait : 0), out var info, out resource);
+                    lastPresentTime = info.LastPresentTime;
+                    accumFrames = info.AccumulatedFrames;
+                }
+
+                if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                    break;
 
                 if (hr == DXGI_ERROR_ACCESS_LOST || hr < 0)
                 {
@@ -251,28 +373,43 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
                     return false;
                 }
 
+                bool frameAcquired = true;
+                bool releaseResourcesAfter = false;
                 try
                 {
-                    bool hasDesktopPixels = info.LastPresentTime != 0 || info.AccumulatedFrames > 0 || !session.HasValidFrame;
+                    bool hasDesktopPixels = lastPresentTime != 0 || accumFrames > 0 || !session.HasGpuOwnedFrame;
                     if (hasDesktopPixels)
                     {
-                        if (!CopyResourceToCache(session, resource))
+                        bool gpuCopied = _customAdapter != null
+                            ? _customAdapter.CopyToGpuOwnedTexture(session.Device, session.Context, resource, ref session.GpuOwnedTexture, session.Width, session.Height)
+                            : CopyResourceToGpuOwnedTexture(session, resource);
+
+                        if (!gpuCopied)
                         {
-                            session.ReleaseResources();
+                            // P6.1: Mark for resource cleanup AFTER DuplReleaseFrame runs in finally!
+                            session.InvalidateCache();
+                            releaseResourcesAfter = true;
                             return false;
                         }
-                        if (info.LastPresentTime != 0)
-                            session.LastPresentTime = info.LastPresentTime;
+
+                        session.HasGpuOwnedFrame = true;
+                        session.CpuCacheUpToDate = false;
+                        if (lastPresentTime != 0)
+                            session.LastPresentTime = lastPresentTime;
                     }
                 }
                 finally
                 {
-                    ComRelease(ref resource);
-                    _ = DuplReleaseFrame(session.Duplication);
+                    ReleaseResourceHelper(ref resource);
+                    if (frameAcquired && session.Duplication != IntPtr.Zero)
+                    {
+                        _ = ReleaseFrameHelper(session.Duplication);
+                        frameAcquired = false;
+                    }
+                    if (releaseResourcesAfter)
+                        session.ReleaseResources();
                 }
 
-                // If the first acquire right after init had LastPresentTime == 0 (cursor-only metadata),
-                // retry once briefly so we get real desktop pixels rather than a black initial surface.
                 if (pass == 0 && session.LastPresentTime == 0)
                 {
                     maxWait = 60;
@@ -281,8 +418,30 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
                 break;
             }
 
-            if (!session.HasValidFrame || session.CachedBgra == null || session.LastPresentTime == 0)
+            if (!session.HasGpuOwnedFrame || session.GpuOwnedTexture == IntPtr.Zero || session.LastPresentTime == 0)
                 return false;
+
+            if (!session.CpuCacheUpToDate || session.CachedBgra == null)
+            {
+                long bytesCopied;
+                bool mapOk = _customAdapter != null
+                    ? _customAdapter.ReadbackTextureToCpu(
+                        session.Device, session.Context, session.GpuOwnedTexture,
+                        ref session.StagingTexture, session.Width, session.Height,
+                        ref session.CachedBgra, out bytesCopied)
+                    : ReadbackGpuOwnedTextureToCache(session, out bytesCopied);
+
+                if (!mapOk || session.CachedBgra == null)
+                {
+                    session.InvalidateCache();
+                    session.ReleaseResources();
+                    return false;
+                }
+
+                Interlocked.Add(ref _totalCpuReadbackBytes, bytesCopied);
+                session.CpuCacheUpToDate = true;
+                session.HasValidFrame = true;
+            }
 
             if (cropMonX < 0 || cropMonY < 0 || cropMonX + cropW > session.Width || cropMonY + cropH > session.Height)
                 return false;
@@ -290,6 +449,18 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
             bitmap = ExtractCropBitmap(session.CachedBgra, session.Width, cropMonX, cropMonY, cropW, cropH);
             return bitmap != null;
         }
+    }
+
+    private void ReleaseResourceHelper(ref IntPtr ptr)
+    {
+        if (_customAdapter != null) _customAdapter.ReleaseComObject(ref ptr);
+        else ComRelease(ref ptr);
+    }
+
+    private int ReleaseFrameHelper(IntPtr duplication)
+    {
+        if (duplication == IntPtr.Zero) return -1;
+        return _customAdapter != null ? _customAdapter.ReleaseFrame(duplication) : DuplReleaseFrame(duplication);
     }
 
     private bool EnsureInitialized(MonitorSession session, MonitorInfoDto monitor)
@@ -306,6 +477,17 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
             return false;
 
         session.ReleaseResources();
+
+        if (_customAdapter != null)
+        {
+            if (!_customAdapter.TryInitialize(monitor, out session.Device, out session.Context, out session.Duplication, out session.Width, out session.Height, out int cdMs))
+            {
+                session.CooldownUntilMs = now + Math.Max(0, cdMs);
+                return false;
+            }
+            session.LastPresentTime = 0;
+            return true;
+        }
 
         IntPtr factory = IntPtr.Zero;
         try
@@ -439,7 +621,7 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
         }
     }
 
-    private static bool CopyResourceToCache(MonitorSession session, IntPtr desktopResource)
+    private static bool CopyResourceToGpuOwnedTexture(MonitorSession session, IntPtr desktopResource)
     {
         if (ComQueryInterface(desktopResource, IID_ID3D11Texture2D, out IntPtr tex) < 0 || tex == IntPtr.Zero)
             return false;
@@ -448,16 +630,15 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
         {
             Texture2DGetDesc(tex, out var desc);
 
-            // Only handle standard 8-bit BGRA SDR formats; fall back to GDI for 10/16-bit HDR surfaces
             if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
                 return false;
 
             if (desc.Width != session.Width || desc.Height != session.Height)
                 return false;
 
-            if (session.StagingTexture == IntPtr.Zero)
+            if (session.GpuOwnedTexture == IntPtr.Zero)
             {
-                var stagingDesc = new D3D11_TEXTURE2D_DESC
+                var gpuDesc = new D3D11_TEXTURE2D_DESC
                 {
                     Width = desc.Width,
                     Height = desc.Height,
@@ -466,55 +647,21 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
                     Format = desc.Format,
                     SampleCount = 1,
                     SampleQuality = 0,
-                    Usage = D3D11_USAGE_STAGING,
+                    Usage = D3D11_USAGE_DEFAULT,
                     BindFlags = 0,
-                    CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+                    CPUAccessFlags = 0,
                     MiscFlags = 0
                 };
 
-                if (DeviceCreateTexture2D(session.Device, in stagingDesc, IntPtr.Zero, out session.StagingTexture) < 0 ||
-                    session.StagingTexture == IntPtr.Zero)
+                if (DeviceCreateTexture2D(session.Device, in gpuDesc, IntPtr.Zero, out session.GpuOwnedTexture) < 0 ||
+                    session.GpuOwnedTexture == IntPtr.Zero)
                 {
                     return false;
                 }
             }
 
-            ContextCopyResource(session.Context, session.StagingTexture, tex);
-
-            if (ContextMap(session.Context, session.StagingTexture, 0, D3D11_MAP_READ, 0, out var mapped) < 0)
-                return false;
-
-            try
-            {
-                int rowBytes = session.Width * 4;
-                int totalBytes = rowBytes * session.Height;
-                if (session.CachedBgra == null || session.CachedBgra.Length != totalBytes)
-                    session.CachedBgra = new byte[totalBytes];
-
-                fixed (byte* dstBase = session.CachedBgra)
-                {
-                    byte* srcBase = (byte*)mapped.pData;
-                    if (mapped.RowPitch == (uint)rowBytes)
-                    {
-                        Buffer.MemoryCopy(srcBase, dstBase, totalBytes, totalBytes);
-                    }
-                    else
-                    {
-                        int pitch = (int)mapped.RowPitch;
-                        for (int y = 0; y < session.Height; y++)
-                        {
-                            Buffer.MemoryCopy(srcBase + (long)y * pitch, dstBase + (long)y * rowBytes, rowBytes, rowBytes);
-                        }
-                    }
-                }
-
-                session.HasValidFrame = true;
-                return true;
-            }
-            finally
-            {
-                ContextUnmap(session.Context, session.StagingTexture, 0);
-            }
+            ContextCopyResource(session.Context, session.GpuOwnedTexture, tex);
+            return true;
         }
         finally
         {
@@ -522,23 +669,104 @@ public sealed unsafe class DxgiDesktopDuplicator : IDisposable
         }
     }
 
-    private static (long AreaPx, int Count) ReadDirtyRectArea(IntPtr duplication, uint metadataBytes)
+    private static bool ReadbackGpuOwnedTextureToCache(MonitorSession session, out long bytesCopied)
+    {
+        bytesCopied = 0;
+        if (session.GpuOwnedTexture == IntPtr.Zero)
+            return false;
+
+        Texture2DGetDesc(session.GpuOwnedTexture, out var desc);
+        if (session.StagingTexture == IntPtr.Zero)
+        {
+            var stagingDesc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = desc.Width,
+                Height = desc.Height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = desc.Format,
+                SampleCount = 1,
+                SampleQuality = 0,
+                Usage = D3D11_USAGE_STAGING,
+                BindFlags = 0,
+                CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+                MiscFlags = 0
+            };
+
+            if (DeviceCreateTexture2D(session.Device, in stagingDesc, IntPtr.Zero, out session.StagingTexture) < 0 ||
+                session.StagingTexture == IntPtr.Zero)
+            {
+                return false;
+            }
+        }
+
+        ContextCopyResource(session.Context, session.StagingTexture, session.GpuOwnedTexture);
+
+        if (ContextMap(session.Context, session.StagingTexture, 0, D3D11_MAP_READ, 0, out var mapped) < 0)
+            return false;
+
+        try
+        {
+            int rowBytes = session.Width * 4;
+            int totalBytes = rowBytes * session.Height;
+            if (session.CachedBgra == null || session.CachedBgra.Length != totalBytes)
+                session.CachedBgra = new byte[totalBytes];
+
+            fixed (byte* dstBase = session.CachedBgra)
+            {
+                byte* srcBase = (byte*)mapped.pData;
+                if (mapped.RowPitch == (uint)rowBytes)
+                {
+                    Buffer.MemoryCopy(srcBase, dstBase, totalBytes, totalBytes);
+                }
+                else
+                {
+                    int pitch = (int)mapped.RowPitch;
+                    for (int y = 0; y < session.Height; y++)
+                    {
+                        Buffer.MemoryCopy(srcBase + (long)y * pitch, dstBase + (long)y * rowBytes, rowBytes, rowBytes);
+                    }
+                }
+            }
+
+            bytesCopied = totalBytes;
+            session.HasValidFrame = true;
+            return true;
+        }
+        finally
+        {
+            ContextUnmap(session.Context, session.StagingTexture, 0);
+        }
+    }
+
+    private static (long AreaPx, int Count, Win32.RECT UnionRect) ReadDirtyRectArea(IntPtr duplication, uint metadataBytes, int fullW, int fullH)
     {
         int maxRects = Math.Clamp((int)(metadataBytes / (uint)sizeof(Win32.RECT)) + 4, 16, 512);
         var rects = new Win32.RECT[maxRects];
         fixed (Win32.RECT* ptr = rects)
         {
             int hr = DuplGetFrameDirtyRects(duplication, (uint)(maxRects * sizeof(Win32.RECT)), ptr, out uint reqBytes);
-            if (hr < 0) return (0, 0);
+            if (hr < 0) return (0, 0, default);
             int count = Math.Min(maxRects, (int)(reqBytes / (uint)sizeof(Win32.RECT)));
             long area = 0;
+            int minL = fullW, minT = fullH, maxR = 0, maxB = 0;
             for (int i = 0; i < count; i++)
             {
                 int w = Math.Max(0, rects[i].Width);
                 int h = Math.Max(0, rects[i].Height);
                 area += (long)w * h;
+                if (w > 0 && h > 0)
+                {
+                    minL = Math.Min(minL, rects[i].Left);
+                    minT = Math.Min(minT, rects[i].Top);
+                    maxR = Math.Max(maxR, rects[i].Right);
+                    maxB = Math.Max(maxB, rects[i].Bottom);
+                }
             }
-            return (area, count);
+            var unionRect = maxR > minL && maxB > minT
+                ? new Win32.RECT { Left = Math.Max(0, minL), Top = Math.Max(0, minT), Right = Math.Min(fullW, maxR), Bottom = Math.Min(fullH, maxB) }
+                : new Win32.RECT { Left = 0, Top = 0, Right = fullW, Bottom = fullH };
+            return (area, count, unionRect);
         }
     }
 

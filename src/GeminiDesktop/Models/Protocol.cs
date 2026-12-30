@@ -10,8 +10,25 @@ public enum SpeedProfile
     Hyper
 }
 
+public static class IpcProtocol
+{
+    public const int CurrentSafetyProtocolVersion = 2;
+}
+
 public sealed class IpcRequest
 {
+    [JsonPropertyName("protocolVersion")]
+    public int ProtocolVersion { get; set; } = IpcProtocol.CurrentSafetyProtocolVersion;
+
+    [JsonPropertyName("clientId")]
+    public string? ClientId { get; set; }
+
+    [JsonPropertyName("requestId")]
+    public string? RequestId { get; set; }
+
+    [JsonPropertyName("cancelRequestId")]
+    public string? CancelRequestId { get; set; }
+
     [JsonPropertyName("command")]
     public string Command { get; set; } = string.Empty;
 
@@ -21,6 +38,21 @@ public sealed class IpcRequest
 
 public sealed class IpcResponse
 {
+    [JsonPropertyName("protocolVersion")]
+    public int ProtocolVersion { get; set; } = IpcProtocol.CurrentSafetyProtocolVersion;
+
+    [JsonPropertyName("requestId")]
+    public string? RequestId { get; set; }
+
+    [JsonPropertyName("hostInstanceId")]
+    public string? HostInstanceId { get; set; }
+
+    [JsonPropertyName("sessionId")]
+    public long SessionId { get; set; }
+
+    [JsonPropertyName("knownCompleted")]
+    public bool? KnownCompleted { get; set; }
+
     [JsonPropertyName("ok")]
     public bool Ok { get; set; }
 
@@ -138,6 +170,18 @@ public sealed class UiElementInfo
 
     [JsonPropertyName("centerImageY")]
     public int CenterImageY { get; set; }
+
+    [JsonIgnore]
+    public long WindowHandle { get; set; }
+
+    [JsonIgnore]
+    public long CaptureSessionId { get; set; }
+
+    [JsonIgnore]
+    public long CaptureGeneration { get; set; }
+
+    [JsonIgnore]
+    public int MonitorIndex { get; set; }
 
     // Physical virtual-screen pixel coordinates (for exact Win32 clicking & overlay highlight)
     [JsonIgnore]

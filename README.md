@@ -28,15 +28,15 @@ Because DeepLink runs locally as an Antigravity plugin, it runs on your existing
 
 ---
 
-## Key Features (v1.6.0)
+## Key Features (v1.7.0)
 
-- **GPU-Accelerated DXGI Capture & Hardware Dirty-Rect Settle:** Uses zero-dependency COM `IDXGIOutputDuplication` (~3–6ms warm capture, ~2ms dirty-rect polling, automatic GDI fallback on HDR/rotated outputs) with pre-action baseline comparison so captures snap as soon as the new UI finishes painting.
-- **3-Way Parallel Capture (DXGI + Native COM UIA3 + Native-Resolution Windows OCR):** Captures GPU pixels, single-IPC COM UIA3 trees (with popup/dropdown discovery, Z-order occlusion filtering, and clean pattern-verified states), and offline 1:1 native-resolution `Windows.Media.Ocr` **all concurrently** — zero external NuGet packages, zero API keys, and ~100ms end-to-end.
-- **Semantic Action Batching + `near_text` Disambiguation:** Chain multi-step desktop workflows inside a single `desktop_run_actions` call using live local `element_name`/`automation_id` (UIA3), `text` (native-res OCR with fuzzy confusable fallback), `near_text` (row-weighted proximity for repeated buttons like *"Turn on"* or *"Edit"*), `wait_for(element_name/text/visual_change)`, and optional `direct_uia` invocation.
-- **Speed Profiles (Balanced / Turbo / Hyper) + 1ms High-Resolution Timing:** Eliminates Windows' default 15.6ms `Task.Delay` quantization via `timeBeginPeriod(1)` and chunked SendInput bursts while keeping crisp 1280px capture across every speed tier.
-- **Orchestrator + Fast Executor Architecture (`deeplink-operator`):** Bundles a dedicated `flash` executor subagent (`agents/deeplink-operator.md`) alongside eager-loaded core MCP tools (`desktop_see_screen`, `desktop_read_ui`, `desktop_click`, `desktop_type`, `desktop_run_actions`, `desktop_pause_for_user`, `desktop_end_session`). Supports text-first execution (`include_image: false` / inline UIA3 + OCR) to slash LLM round-trips while keeping crisp screenshots and nested lossless PNG zoom crops available whenever visual context is needed.
-- **Native Glowing DeepLink Cursor & Dual-Contrast Precision Grid:** Swaps the active Windows cursor cleanly to a high-DPI 32-bit ARGB glowing DeepLink pointer during live sessions (with halo, comet trail, click ripples, and attached action pill). Screenshots automatically include a dual-contrast 100px/50px ruler grid (readable on both pure-white and dark-mode UIs) and a magenta last-click crosshair marker for instant self-correction.
-- **Skydive-Style Physical Mouse Takeover + Instant `ESC` Kill-Switch:** Moving or clicking your physical mouse during active control yields immediately into warm amber *"Your Turn"* pause mode, alongside a low-level `WH_KEYBOARD_LL` global `ESC` kill-switch, `desktop_pause_for_user` hand-offs, UIPI elevated-window warnings, and host-enforced **Read-Only Observer Mode**.
+- **GPU-Accelerated DXGI Capture & Zero-Readback Dirty-Rect Observation:** Uses zero-dependency COM `IDXGIOutputDuplication` (~3–6ms warm capture, ~2ms GPU-retained dirty-rect polling with deferred CPU readback, automatic GDI fallback on HDR/rotated outputs) and a single-owner multi-consumer display broker so pages and animations settle cleanly without redundant frame copies.
+- **3-Way Parallel Capture (DXGI + Native COM UIA3 + ROI-First Windows OCR):** Captures GPU pixels, single-IPC COM UIA3 trees (with `SetWinEventHook` change coalescing, popup/dropdown discovery, Z-order occlusion filtering, and clean pattern-verified states), and offline 1:1 native-resolution `Windows.Media.Ocr` (inspecting dirty regions first with bounded expansion) — zero external NuGet packages, zero API keys, and ~100ms end-to-end.
+- **Verified Semantic Batching (`ensure_checked`, `expect`, `changes_only`):** Chain multi-step desktop workflows inside a single `desktop_run_actions` call (~50–150ms/step locally without screenshot-per-click round-trips) with upfront whole-batch validation, `ensure_checked` idempotent toggle verification, optional `expect` postconditions, strict normalized `near_text` disambiguation, and compact `changes_only` baseline diffs.
+- **Adaptive Speed Profiles (Balanced / Turbo / Hyper) + Pre-Mouse-Down Recheck:** Eliminates Windows' default 15.6ms `Task.Delay` quantization via `timeBeginPeriod(1)`, adapts cursor glide to travel distance and target size, re-verifies live control identity right before mouse-down, and serializes ownership-verified clipboard pastes.
+- **Direct Verified Batches + Fast Executor Subagent (`deeplink-operator`):** Executes short unambiguous sequences directly in one verified batch or delegates exploratory multi-turn workflows to the bundled `flash` executor (`agents/deeplink-operator.md`) alongside 7 eager-loaded core MCP tools.
+- **Native Glowing DeepLink Cursor, Live Step Progress & Redaction:** Swaps the active Windows cursor to a high-DPI 32-bit ARGB glowing DeepLink pointer during live sessions with live HUD progress (`Step 1 of 3`, `Verifying 2 of 3`) while keeping raw typed text, secrets, and clipboard contents out of overlays and diagnostics.
+- **0ms Physical Mouse & Keyboard Takeover + Instant `ESC` Kill-Switch:** Clicking or moving your physical mouse—or typing on your physical keyboard—during active control yields immediately into latched warm-amber *"Your Turn"* pause mode until you resume, alongside a low-level `WH_KEYBOARD_LL` global `ESC` kill-switch, observation-blocked `desktop_pause_for_user` credential hand-offs, non-replay IPC (`OUTCOME_UNKNOWN`), UIPI elevated-window blocking, and host-enforced **Read-Only Observer Mode**.
 
 ---
 
@@ -148,7 +148,7 @@ DeepLink shows its live state around the target monitor at all times:
 Open the **DeepLink Control Panel** anytime from the Start Menu (**DeepLink Control Panel**) or by clicking the DeepLink icon in your Windows System Tray:
 
 - **Target Monitor & Preview Frame:** Choose your default framed display and preview the overlay before starting a session.
-- **Speed Profile (Balanced / Turbo / Hyper):** Pick between smooth visual glides (`Balanced`), brisk default execution (`Turbo`), or Skydive-speed 16ms micro-glides and 12ms batch pacing (`Hyper`) — with crisp 1280px capture across all three modes.
+- **Speed Profile (Balanced / Turbo / Hyper):** Pick between smooth visual glides (`Balanced`), brisk default execution (`Turbo`), or maximum native speed (`Hyper` — adaptive micro-glides and 12ms batch pacing) — with crisp 1280px capture across all three modes.
 - **Custom Glowing DeepLink Cursor:** Toggle the native glowing DeepLink cursor, halo, comet trail, and attached action pill on or off.
 - **Windows Native OCR (Native-Res Parallel):** Runs offline Windows 10/11 OCR in parallel with UIA3 on every capture so browsers, hybrid/WebView/Electron apps, remote desktops, and security dialogs are immediately readable and clickable by text.
 - **Yield Control on Physical Mouse Move:** Automatically pauses DeepLink into warm amber *"Your Turn"* mode the instant you move or click your physical mouse.
@@ -184,6 +184,20 @@ DeepLink exposes 18 tools under the `windows-computer-use_desktop` MCP server (t
 | `desktop_launch_app` | No | Launches an app, file, folder, or URL and automatically moves/focuses its window onto the framed monitor. |
 | `desktop_clipboard` | No | Reads or writes plain text on the Windows clipboard on the existing STA dispatcher. |
 | `desktop_highlight` | No | Draws a glowing labeled callout box on any UIA element, OCR text (+ `near_text`), or coordinate without clicking. |
+
+### Verified Actions and Safety Refusal Codes
+
+All 18 tool names and required parameters remain backward-compatible while enforcing stricter pre-dispatch target verification and honest postcondition reporting:
+
+- **Additive Optional Arguments & Batch Actions:** `desktop_run_actions` supports `ensure_checked` (skips already-satisfied toggles with zero clicks, toggles once, verifies state transition, and refuses indeterminate controls) and optional `expect` postcondition objects on mutating steps, returning `[verified]`, `[skipped_already_satisfied]`, or `[executed_unverified]`. Optional `changes_only: true` returns compact diffs against a scoped monitor/session baseline while preserving warnings and verification evidence.
+- **Explicit Refusal of Ambiguous or Unsafe Targets (Zero Input Dispatched):**
+  - `TARGET_AMBIGUOUS`: Multiple matching controls exist and neither a unique `near_text` anchor nor an explicit `match_index` was supplied.
+  - `TARGET_STALE`: An `element_id` belongs to an older capture generation, monitor, window, or pre-scroll/pre-mutation state, or pre-mouse-down live verification detected that the control moved or changed identity.
+  - `TARGET_OUT_OF_SCOPE`: Coordinates lie outside the captured image or framed monitor bounds (refused instead of clamping to monitor edges).
+  - `BATCH_INVALID`: Upfront whole-batch validation rejected a malformed step or invalid key chord before Step 1 ran.
+  - `WAIT_TIMEOUT`: `desktop_wait_for` (or batch `wait_for`) reached `timeout_ms` without jointly satisfying all specified `window_title`, `element_name`, `text`, and `visual_change` clauses (`isError: true` even when `see_after: true` attaches a recovery image).
+  - `OUTCOME_UNKNOWN`: An IPC reply was lost after a mutating request was written and completion could not be verified from the host request ledger without risking duplicate execution (inspect live UI state read-only before retrying).
+  - `ABORTED_BY_ESC` / `LOCKED_AFTER_ESC` / `PAUSED_USER_TAKEOVER` / `PAUSED_FOR_USER_HANDOFF` / `READ_ONLY_OBSERVER_MODE`: Immediate host-enforced stop or read-only lock states.
 
 ---
 
@@ -244,8 +258,8 @@ dotnet publish .\src\GeminiDesktop\GeminiDesktop.csproj -c Release -o .\dist --n
 To publish a new GitHub Release automatically via GitHub Actions (`.github/workflows/release.yml`), tag a commit with a `v`-prefixed version and push the tag:
 
 ```powershell
-git tag v1.6.0
-git push origin v1.6.0
+git tag v1.7.0
+git push origin v1.7.0
 ```
 
 GitHub Actions builds a self-contained `win-x64` release bundle, computes its SHA-256 checksum, and creates the GitHub Release with `DeepLink-win-x64.zip` and `DeepLink-win-x64.zip.sha256` attached.

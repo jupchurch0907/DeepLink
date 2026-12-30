@@ -1,9 +1,10 @@
+using GeminiDesktop.Host;
 using GeminiDesktop.Models;
 using WinForms = System.Windows.Forms;
 
 namespace GeminiDesktop.Automation;
 
-public sealed class MonitorManager
+public sealed class MonitorManager : IDisplayProvider
 {
     public List<MonitorInfoDto> GetMonitors(int selectedMonitorIndex = 0)
     {

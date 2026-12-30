@@ -223,7 +223,7 @@ public partial class ControlPanelWindow : Window
 
     private void StopNowBtn_Click(object sender, RoutedEventArgs e) => _controller.TriggerEmergencyStop("Control Panel Stop button");
 
-    private void ResumeBtn_Click(object sender, RoutedEventArgs e) => _controller.ClearEscAbort("Manual Resume");
+    private void ResumeBtn_Click(object sender, RoutedEventArgs e) => _controller.ResumeUserControl("Control Panel");
 
     private void ClearLogBtn_Click(object sender, RoutedEventArgs e) => _logs.Clear();
 }

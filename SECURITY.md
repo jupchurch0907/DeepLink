@@ -8,8 +8,8 @@ DeepLink gives Google Antigravity direct visual observation and GUI automation o
 
 | Version | Supported | Notes |
 | :--- | :---: | :--- |
-| `1.6.x` | Yes | Current release line (DXGI, native COM UIA3, native-res Windows OCR, physical mouse takeover) |
-| `< 1.6.0` | No | Please upgrade to the latest release |
+| `1.7.x` | Yes | Current release line (verified batches, zero-grace mouse & typing takeover, non-replay IPC v2, deferred GPU DXGI) |
+| `< 1.7.0` | No | Please upgrade to the latest release |
 
 ---
 
@@ -38,7 +38,7 @@ DeepLink is built as a single `.NET 9` WPF executable (`GeminiDesktop.exe`) with
 | **Network & Telemetry** | **100% local execution.** DeepLink opens **no inbound network ports**, makes **no outbound network calls** at runtime, embeds **no third-party API keys**, and collects **zero telemetry**. Screenshots and UI metadata flow only over local stdio/Named Pipe IPC to your active Google Antigravity session. |
 | **Local IPC Isolation** | The MCP stdio bridge (`GeminiDesktop.exe --mcp`) talks to the tray host (`GeminiDesktop.exe --tray`) over a per-user Named Pipe (`GeminiDesktop.IPC.v1.<user>`) configured with `PipeOptions.CurrentUserOnly` on both server and client, preventing cross-user access on shared or RDS machines. |
 | **Same-User Trust Boundary** | Any process running under the **same Windows user account** can connect to the per-user Named Pipe while the host is running (equivalent to the privileges any same-user process already holds to call Win32 `SendInput` or capture the desktop). **Do not run DeepLink elevated as Administrator**, as doing so would widen this local boundary and bypass UIPI protections. |
-| **Global Hooks Privacy** | `WH_KEYBOARD_LL` (`EscKillSwitch`) inspects **only** physical `VK_ESCAPE` presses while a session is armed and discards all other keystrokes immediately without logging or storing them. `WH_MOUSE_LL` (`UserTakeoverMonitor`) tracks physical pointer movement/clicks only while an active input command is executing so you can take back control immediately. |
+| **Global Hooks Privacy** | `WH_KEYBOARD_LL` (`EscKillSwitch`) checks physical `VK_ESCAPE` presses (consumed for emergency stop) and, when physical takeover is enabled during active control, treats any non-injected physical key-down strictly as a boolean user-takeover signal—without reading, translating, logging, storing key histories, or suppressing user typing. `WH_MOUSE_LL` (`UserTakeoverMonitor`) detects physical clicks from the first instant and pointer movement past a jitter threshold while active control is armed so you can take back control immediately. |
 | **Password & Credential Handling** | Windows UI Automation skips reading values from password-masked controls (`IsPassword == true`), reporting `[password]` instead. Typed text is never persisted to disk; the Control Panel Live Action Feed records only character counts (`Typed N chars`), not typed strings. |
 | **Cursor & Overlay Integrity** | The custom glowing cursor is generated in memory (no temporary cursor files) and restored via `SPI_SETCURSORS` on Pause, `ESC`, End Session, Observer Mode, `ProcessExit`, and unhandled exceptions. The monitor frame uses `WDA_EXCLUDEFROMCAPTURE` so overlays stay visible to the user without contaminating captures. |
 

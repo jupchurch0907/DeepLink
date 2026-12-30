@@ -9,6 +9,9 @@ release-pkg/
 # Generated machine-local plugin config (created by install.ps1)
 mcp_config.json
 
+# Internal engineering work order
+ANTIGRAVITY_IMPLEMENTATION.md
+
 # Visual Studio / IDE / OS files
 .vs/
 .vscode/

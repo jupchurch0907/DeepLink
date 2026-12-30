@@ -60,16 +60,16 @@
 
   const STATE_COPY = {
     active: {
-      hud: "DeepLink Active • Monitor 2 • Press ESC to stop",
-      pill: "Clicking [14]",
+      hud: "DeepLink Active • Step 2 of 3 • Press ESC to stop",
+      pill: "Verifying 2 of 3",
       caption:
-        "Active sessions surround your target monitor with a capture-excluded gradient border, glowing native cursor, and live HUD."
+        "Active sessions surround your target monitor with a capture-excluded gradient border, adaptive glowing cursor, and secret-redacted step progress."
     },
     paused: {
-      hud: "Your Turn • Standard cursor restored • Enter credentials or approve",
+      hud: "Your Turn • Observation suspended • Enter credentials or approve",
       pill: "Paused",
       caption:
-        "Warm amber Your Turn state hands the standard Windows cursor back to you for logins, MFA prompts, or approvals."
+        "Warm amber Your Turn state restores your Windows cursor, suspends background screen observation, and waits for your explicit resume."
     },
     observer: {
       hud: "Observer Mode • Read-only screen viewing & highlights",

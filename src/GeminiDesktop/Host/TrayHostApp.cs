@@ -73,7 +73,7 @@ public sealed class TrayHostApp : IDisposable
         var speedMenu = new WinForms.ToolStripMenuItem("Speed Profile");
         var balItem = new WinForms.ToolStripMenuItem("Balanced (smooth visual)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Balanced);
         var turboItem = new WinForms.ToolStripMenuItem("Turbo (fast & crisp)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Turbo);
-        var hyperItem = new WinForms.ToolStripMenuItem("Hyper (Skydive speed)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Hyper);
+        var hyperItem = new WinForms.ToolStripMenuItem("Hyper (Max native speed)", null, (_, _) => _controller.SpeedProfile = SpeedProfile.Hyper);
         speedMenu.DropDownItems.AddRange(new WinForms.ToolStripItem[] { balItem, turboItem, hyperItem });
         speedMenu.DropDownOpening += (_, _) =>
         {
@@ -102,7 +102,7 @@ public sealed class TrayHostApp : IDisposable
 
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add(new WinForms.ToolStripMenuItem("Emergency Stop (ESC)", null, (_, _) => _controller.TriggerEmergencyStop("System Tray")));
-        menu.Items.Add(new WinForms.ToolStripMenuItem("Resume / Clear ESC Lock", null, (_, _) => _controller.ClearEscAbort("System Tray")));
+        menu.Items.Add(new WinForms.ToolStripMenuItem("Resume / Clear ESC Lock", null, (_, _) => _controller.ResumeUserControl("System Tray")));
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add(new WinForms.ToolStripMenuItem("Quit DeepLink", null, (_, _) => ShutdownApp()));
 

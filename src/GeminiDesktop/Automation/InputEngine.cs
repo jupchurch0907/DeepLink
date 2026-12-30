@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using GeminiDesktop.Host;
 using GeminiDesktop.Models;
 using GeminiDesktop.Native;
 using WinForms = System.Windows.Forms;
@@ -7,9 +8,22 @@ using Wpf = System.Windows;
 
 namespace GeminiDesktop.Automation;
 
+public sealed class InputDeliveryException : Exception
+{
+    public uint ExpectedEvents { get; }
+    public uint DeliveredEvents { get; }
+
+    public InputDeliveryException(uint expectedEvents, uint deliveredEvents, string detail)
+        : base($"{(deliveredEvents == 0 ? "INPUT_BLOCKED" : "PARTIAL_INPUT_UNCERTAIN")}: {detail} ({deliveredEvents}/{expectedEvents} events delivered).")
+    {
+        ExpectedEvents = expectedEvents;
+        DeliveredEvents = deliveredEvents;
+    }
+}
+
 /// <summary>
-/// High-precision Windows input engine supporting Balanced, Turbo, and Hyper (Skydive-speed)
-/// profiles. Uses 1ms multimedia timer resolution (timeBeginPeriod) to eliminate Windows'
+/// High-precision Windows input engine supporting Balanced, Turbo, and Hyper
+/// speed profiles. Uses 1ms multimedia timer resolution (timeBeginPeriod) to eliminate Windows'
 /// default 15.6ms Task.Delay quantization, chunked Unicode bursts, terminal-safe paste logic,
 /// and instant CancellationToken checks for ESC / physical mouse takeover.
 /// </summary>
@@ -17,10 +31,64 @@ public sealed class InputEngine : IDisposable
 {
     private bool _highResTimerActive;
     private readonly object _timerLock = new();
+    private readonly object _heldLock = new();
+    private readonly HashSet<ushort> _hostHeldKeys = new();
+    private readonly HashSet<uint> _hostHeldMouseUpFlags = new();
+    private int _lastSyntheticX;
+    private int _lastSyntheticY;
 
     public bool SmoothCursorGlide { get; set; } = true;
     public SpeedProfile SpeedProfile { get; set; } = SpeedProfile.Turbo;
+    public IMonotonicClock? ClockOverride { get; set; }
+    public (int X, int Y) LastSyntheticCursor => (_lastSyntheticX, _lastSyntheticY);
     public Action<int, int>? OnSyntheticCursorMove { get; set; }
+    public Func<Win32.INPUT[], uint>? RawSendInputOverride { get; set; }
+    public Func<bool>? IsStopSignaled { get; set; }
+
+    private Task DelayInternalAsync(int ms, CancellationToken ct) =>
+        ClockOverride != null ? ClockOverride.DelayAsync(ms, ct) : PreciseDelayAsync(ms, ct);
+
+    public static int ComputeAdaptiveGlideDurationMs(
+        double distancePx,
+        int? targetWidthPx,
+        int? targetHeightPx,
+        SpeedProfile profile,
+        bool smoothCursorGlide)
+    {
+        if (!smoothCursorGlide || distancePx < 10.0)
+            return 0;
+
+        double baseMs = profile switch
+        {
+            SpeedProfile.Hyper => 18.0,
+            SpeedProfile.Turbo => 34.0,
+            _ => 64.0
+        };
+
+        double distFactor = Math.Clamp(Math.Sqrt(distancePx / 400.0), 0.45, 1.90);
+
+        double sizeFactor = 1.0;
+        if (targetWidthPx.HasValue && targetHeightPx.HasValue && targetWidthPx.Value > 0 && targetHeightPx.Value > 0)
+        {
+            int minDim = Math.Min(targetWidthPx.Value, targetHeightPx.Value);
+            int maxDim = Math.Max(targetWidthPx.Value, targetHeightPx.Value);
+            if (minDim <= 18)
+                sizeFactor = 1.42;
+            else if (minDim <= 30)
+                sizeFactor = 1.22;
+            else if (minDim >= 50 && maxDim >= 150)
+                sizeFactor = 0.84;
+        }
+
+        return Math.Max(8, (int)Math.Round(baseMs * distFactor * sizeFactor));
+    }
+
+    private void ThrowIfStopped(CancellationToken ct)
+    {
+        if (IsStopSignaled?.Invoke() == true)
+            throw new OperationCanceledException("Synchronous user stop signal active.");
+        ct.ThrowIfCancellationRequested();
+    }
 
     public bool TurboMode
     {
@@ -120,50 +188,56 @@ public sealed class InputEngine : IDisposable
         }
     }
 
-    public async Task MoveCursorAsync(int targetX, int targetY, CancellationToken ct, int? glideMsOverride = null)
+    public async Task MoveCursorAsync(
+        int targetX,
+        int targetY,
+        CancellationToken ct,
+        int? glideMsOverride = null,
+        (int Width, int Height)? targetSize = null)
     {
-        ct.ThrowIfCancellationRequested();
+        ThrowIfStopped(ct);
 
-        int defaultGlide = SpeedProfile switch
-        {
-            SpeedProfile.Hyper => 16,
-            SpeedProfile.Turbo => 32,
-            _ => 60
-        };
-
-        int glideMs = glideMsOverride ?? defaultGlide;
-        if (!SmoothCursorGlide || glideMs <= 0)
+        if (!SmoothCursorGlide || (glideMsOverride.HasValue && glideMsOverride.Value <= 0))
         {
             MoveAbsolute(targetX, targetY);
             return;
         }
 
-        Win32.GetCursorPos(out var start);
+        Win32.POINT start = new() { X = _lastSyntheticX, Y = _lastSyntheticY };
+        if (RawSendInputOverride == null)
+            Win32.GetCursorPos(out start);
+
         double dist = double.Hypot(targetX - start.X, targetY - start.Y);
-        if (dist < 14)
+        int glideMs = glideMsOverride ?? ComputeAdaptiveGlideDurationMs(dist, targetSize?.Width, targetSize?.Height, SpeedProfile, SmoothCursorGlide);
+        if (glideMs <= 0 || dist < 10.0)
         {
             MoveAbsolute(targetX, targetY);
             return;
         }
+
+        bool isSmallTarget = targetSize.HasValue && Math.Min(targetSize.Value.Width, targetSize.Value.Height) <= 24;
+        int extraPrecisionSteps = isSmallTarget ? 2 : 0;
 
         int steps = SpeedProfile switch
         {
-            SpeedProfile.Hyper => Math.Clamp(glideMs / 4, 2, 5),
-            SpeedProfile.Turbo => Math.Clamp(glideMs / 5, 4, 8),
-            _ => Math.Clamp(glideMs / 6, 6, 12)
+            SpeedProfile.Hyper => Math.Clamp(glideMs / 4, 2 + (isSmallTarget ? 1 : 0), 6 + extraPrecisionSteps),
+            SpeedProfile.Turbo => Math.Clamp(glideMs / 5, 3 + (isSmallTarget ? 1 : 0), 9 + extraPrecisionSteps),
+            _ => Math.Clamp(glideMs / 6, 5 + (isSmallTarget ? 1 : 0), 13 + extraPrecisionSteps)
         };
         int delayPerStep = Math.Max(2, glideMs / steps);
+        int easePower = isSmallTarget ? 4 : 3;
 
         for (int i = 1; i <= steps; i++)
         {
-            ct.ThrowIfCancellationRequested();
+            ThrowIfStopped(ct);
             double t = (double)i / steps;
-            double eased = 1.0 - Math.Pow(1.0 - t, 3);
+            double eased = 1.0 - Math.Pow(1.0 - t, easePower);
             int cx = (int)Math.Round(start.X + (targetX - start.X) * eased);
             int cy = (int)Math.Round(start.Y + (targetY - start.Y) * eased);
             MoveAbsolute(cx, cy);
-            await PreciseDelayAsync(delayPerStep, ct);
+            await DelayInternalAsync(delayPerStep, ct);
         }
+        ThrowIfStopped(ct);
         MoveAbsolute(targetX, targetY);
     }
 
@@ -173,16 +247,35 @@ public sealed class InputEngine : IDisposable
         string button,
         int clicks,
         IReadOnlyList<string>? modifiers,
-        CancellationToken ct)
+        CancellationToken ct,
+        (int Width, int Height)? targetSize = null,
+        Func<(int ScreenX, int ScreenY)>? preMouseDownRecheck = null)
     {
-        await MoveCursorAsync(screenX, screenY, ct);
+        await MoveCursorAsync(screenX, screenY, ct, targetSize: targetSize);
         int preClickMs = SpeedProfile switch { SpeedProfile.Hyper => 4, SpeedProfile.Turbo => 8, _ => 14 };
-        await PreciseDelayAsync(preClickMs, ct);
+        await DelayInternalAsync(preClickMs, ct);
+        ThrowIfStopped(ct);
+
+        if (preMouseDownRecheck != null)
+        {
+            var (updatedX, updatedY) = preMouseDownRecheck();
+            ThrowIfStopped(ct);
+            if (updatedX != screenX || updatedY != screenY)
+            {
+                screenX = updatedX;
+                screenY = updatedY;
+                MoveAbsolute(screenX, screenY);
+            }
+        }
 
         var modVks = ResolveModifiers(modifiers);
         try
         {
-            foreach (var vk in modVks) SendKey(vk, keyUp: false);
+            foreach (var vk in modVks)
+            {
+                ThrowIfStopped(ct);
+                SendKey(vk, keyUp: false);
+            }
 
             var (downFlag, upFlag) = (button ?? "left").ToLowerInvariant() switch
             {
@@ -197,18 +290,23 @@ public sealed class InputEngine : IDisposable
             int count = Math.Clamp(clicks, 1, 3);
             for (int i = 0; i < count; i++)
             {
-                ct.ThrowIfCancellationRequested();
+                ThrowIfStopped(ct);
                 SendMouseFlags(downFlag);
-                await PreciseDelayAsync(holdMs, ct);
-                SendMouseFlags(upFlag);
+                try
+                {
+                    await DelayInternalAsync(holdMs, ct);
+                }
+                finally
+                {
+                    SendMouseFlags(upFlag, isCleanupRelease: true);
+                }
                 if (i + 1 < count)
-                    await PreciseDelayAsync(betweenClicksMs, ct);
+                    await DelayInternalAsync(betweenClicksMs, ct);
             }
         }
         finally
         {
-            for (int i = modVks.Count - 1; i >= 0; i--)
-                SendKey(modVks[i], keyUp: true);
+            ReleaseAllStuckInputs();
         }
     }
 
@@ -225,17 +323,18 @@ public sealed class InputEngine : IDisposable
         int dragMs = SpeedProfile switch { SpeedProfile.Hyper => 70, SpeedProfile.Turbo => 100, _ => 160 };
 
         await MoveCursorAsync(fromX, fromY, ct, approachMs);
-        await PreciseDelayAsync(SpeedProfile == SpeedProfile.Hyper ? 12 : 22, ct);
+        await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyper ? 12 : 22, ct);
+        ThrowIfStopped(ct);
         SendMouseFlags(downFlag);
         try
         {
-            await PreciseDelayAsync(SpeedProfile == SpeedProfile.Hyper ? 16 : 28, ct);
+            await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyper ? 16 : 28, ct);
             await MoveCursorAsync(toX, toY, ct, dragMs);
-            await PreciseDelayAsync(SpeedProfile == SpeedProfile.Hyper ? 14 : 24, ct);
+            await DelayInternalAsync(SpeedProfile == SpeedProfile.Hyper ? 14 : 24, ct);
         }
         finally
         {
-            SendMouseFlags(upFlag);
+            SendMouseFlags(upFlag, isCleanupRelease: true);
         }
     }
 
@@ -258,7 +357,7 @@ public sealed class InputEngine : IDisposable
             int remaining = abs;
             while (remaining > 0)
             {
-                ct.ThrowIfCancellationRequested();
+                ThrowIfStopped(ct);
                 int send = Math.Min(batch, remaining);
                 SendWheel(Win32.MOUSEEVENTF_WHEEL, step * send * 120);
                 remaining -= send;
@@ -273,7 +372,7 @@ public sealed class InputEngine : IDisposable
             int step = Math.Sign(notches);
             for (int i = 0; i < Math.Abs(notches); i++)
             {
-                ct.ThrowIfCancellationRequested();
+                ThrowIfStopped(ct);
                 SendWheel(Win32.MOUSEEVENTF_HWHEEL, step * 120);
                 await PreciseDelayAsync(notchDelay, ct);
             }
@@ -306,13 +405,14 @@ public sealed class InputEngine : IDisposable
         void FlushPending()
         {
             if (pending.Count == 0) return;
+            ThrowIfStopped(ct);
             SendUnicodeBurst(pending);
             pending.Clear();
         }
 
         for (int i = 0; i < normalized.Length; i++)
         {
-            ct.ThrowIfCancellationRequested();
+            ThrowIfStopped(ct);
             char ch = normalized[i];
             if (ch == '\n' || ch == '\t')
             {
@@ -322,9 +422,10 @@ public sealed class InputEngine : IDisposable
                     await PreciseDelayAsync(chunkDelayMs, ct);
                 }
 
+                ThrowIfStopped(ct);
                 ushort vk = ch == '\n' ? (ushort)0x0D : (ushort)0x09;
                 SendKey(vk, keyUp: false);
-                SendKey(vk, keyUp: true);
+                SendKey(vk, keyUp: true, isCleanupRelease: true);
                 await PreciseDelayAsync(chunkDelayMs, ct);
                 continue;
             }
@@ -376,7 +477,7 @@ public sealed class InputEngine : IDisposable
             int holdDelay = SpeedProfile switch { SpeedProfile.Hyper => 8, SpeedProfile.Turbo => 12, _ => 18 };
             foreach (var vk in vks)
             {
-                ct.ThrowIfCancellationRequested();
+                ThrowIfStopped(ct);
                 SendKey(vk, keyUp: false);
                 if (vks.Count > 1)
                     await PreciseDelayAsync(keyDelay, ct);
@@ -385,22 +486,147 @@ public sealed class InputEngine : IDisposable
         }
         finally
         {
-            for (int i = vks.Count - 1; i >= 0; i--)
-                SendKey(vks[i], keyUp: true);
+            ReleaseAllStuckInputs();
         }
     }
 
+    /// <summary>
+    /// Releases ONLY keys and mouse buttons currently held down by DeepLink itself,
+    /// never releasing keys or buttons physically held by the user.
+    /// </summary>
     public void ReleaseAllStuckInputs()
     {
-        ushort[] mods = { 0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C };
-        foreach (var vk in mods)
+        uint[] heldButtons;
+        ushort[] heldKeys;
+        lock (_heldLock)
         {
-            if ((Win32.GetAsyncKeyState(vk) & 0x8000) != 0)
-                SendKey(vk, keyUp: true);
+            heldButtons = _hostHeldMouseUpFlags.ToArray();
+            heldKeys = _hostHeldKeys.Reverse().ToArray();
+            _hostHeldMouseUpFlags.Clear();
+            _hostHeldKeys.Clear();
         }
-        SendMouseFlags(Win32.MOUSEEVENTF_LEFTUP);
-        SendMouseFlags(Win32.MOUSEEVENTF_RIGHTUP);
-        SendMouseFlags(Win32.MOUSEEVENTF_MIDDLEUP);
+
+        foreach (uint upFlag in heldButtons)
+        {
+            try { SendMouseFlags(upFlag, isCleanupRelease: true); } catch { }
+        }
+
+        foreach (ushort vk in heldKeys)
+        {
+            try { SendKey(vk, keyUp: true, isCleanupRelease: true); } catch { }
+        }
+    }
+
+    private static T RunOnSta<T>(Func<T> func, T fallback)
+    {
+        var disp = Wpf.Application.Current?.Dispatcher;
+        if (disp != null && !disp.HasShutdownStarted)
+        {
+            try { return disp.Invoke(func); }
+            catch { return fallback; }
+        }
+
+        T result = fallback;
+        var t = new Thread(() =>
+        {
+            try { result = func(); }
+            catch { result = fallback; }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join(800);
+        return result;
+    }
+
+    public static ClipboardSnapshot CaptureClipboardSnapshot()
+    {
+        return RunOnSta(() =>
+        {
+            try
+            {
+                uint seq = Win32.GetClipboardSequenceNumber();
+                bool hasNonText = WinForms.Clipboard.ContainsImage() ||
+                                  WinForms.Clipboard.ContainsFileDropList() ||
+                                  WinForms.Clipboard.ContainsAudio();
+                if (hasNonText)
+                {
+                    return new ClipboardSnapshot(Succeeded: true, CanPreserve: false, IsEmpty: false, Text: string.Empty, SequenceNumber: seq);
+                }
+
+                if (WinForms.Clipboard.ContainsText())
+                {
+                    string txt = WinForms.Clipboard.GetText();
+                    return new ClipboardSnapshot(Succeeded: true, CanPreserve: true, IsEmpty: false, Text: txt, SequenceNumber: seq);
+                }
+
+                var dataObj = WinForms.Clipboard.GetDataObject();
+                string[] formats = dataObj?.GetFormats() ?? Array.Empty<string>();
+                if (formats.Length > 0)
+                {
+                    return new ClipboardSnapshot(Succeeded: true, CanPreserve: false, IsEmpty: false, Text: string.Empty, SequenceNumber: seq);
+                }
+
+                return new ClipboardSnapshot(Succeeded: true, CanPreserve: true, IsEmpty: true, Text: string.Empty, SequenceNumber: seq);
+            }
+            catch
+            {
+                return new ClipboardSnapshot(Succeeded: false, CanPreserve: false, IsEmpty: false, Text: string.Empty, SequenceNumber: 0);
+            }
+        }, new ClipboardSnapshot(false, false, false, string.Empty, 0));
+    }
+
+    public static bool TryWriteClipboardAndConfirm(string text, out uint sequenceNumber)
+    {
+        var (ok, seq) = RunOnSta(() =>
+        {
+            try
+            {
+                string target = text ?? string.Empty;
+                WinForms.Clipboard.SetText(target);
+                string readBack = WinForms.Clipboard.ContainsText() ? WinForms.Clipboard.GetText() : string.Empty;
+                if (!string.Equals(readBack, target, StringComparison.Ordinal))
+                    return (false, 0u);
+                return (true, Win32.GetClipboardSequenceNumber());
+            }
+            catch
+            {
+                return (false, 0u);
+            }
+        }, (false, 0u));
+
+        sequenceNumber = seq;
+        return ok;
+    }
+
+    public static bool TryRestoreClipboardIfOwned(ClipboardSnapshot prior, string expectedOwnedText, uint expectedSequenceNumber)
+    {
+        if (!prior.Succeeded || !prior.CanPreserve)
+            return false;
+
+        return RunOnSta(() =>
+        {
+            try
+            {
+                uint curSeq = Win32.GetClipboardSequenceNumber();
+                if (expectedSequenceNumber != 0 && curSeq != expectedSequenceNumber)
+                    return false;
+
+                string curText = WinForms.Clipboard.ContainsText() ? WinForms.Clipboard.GetText() : string.Empty;
+                if (!string.Equals(curText, expectedOwnedText, StringComparison.Ordinal))
+                    return false;
+
+                if (prior.IsEmpty)
+                    WinForms.Clipboard.Clear();
+                else
+                    WinForms.Clipboard.SetText(prior.Text);
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }, false);
     }
 
     /// <summary>
@@ -478,6 +704,22 @@ public sealed class InputEngine : IDisposable
         return proc?.Id ?? 0;
     }
 
+    private uint DispatchInputs(Win32.INPUT[] inputs, string operation, bool isCleanupRelease = false)
+    {
+        if (!isCleanupRelease && IsStopSignaled?.Invoke() == true)
+            throw new OperationCanceledException("Synchronous user stop signal active.");
+
+        uint expected = (uint)inputs.Length;
+        uint sent = RawSendInputOverride != null
+            ? RawSendInputOverride(inputs)
+            : Win32.SendInput(expected, inputs, Marshal.SizeOf<Win32.INPUT>());
+
+        if (sent != expected)
+            throw new InputDeliveryException(expected, sent, operation);
+
+        return sent;
+    }
+
     private void MoveAbsolute(int screenX, int screenY)
     {
         int vx = Win32.GetSystemMetrics(Win32.SM_XVIRTUALSCREEN);
@@ -489,6 +731,8 @@ public sealed class InputEngine : IDisposable
         int absY = (int)Math.Round((screenY - vy) * 65535.0 / Math.Max(1, vh - 1));
 
         OnSyntheticCursorMove?.Invoke(screenX, screenY);
+        _lastSyntheticX = screenX;
+        _lastSyntheticY = screenY;
 
         var inputs = new[]
         {
@@ -506,15 +750,14 @@ public sealed class InputEngine : IDisposable
                 }
             }
         };
-        Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
-        // Only issue SetCursorPos correction if sub-pixel virtual-desktop mapping drifted by >= 1px
-        if (Win32.GetCursorPos(out var actual) && (actual.X != screenX || actual.Y != screenY))
+        DispatchInputs(inputs, "MoveCursor");
+        if (RawSendInputOverride == null && Win32.GetCursorPos(out var actual) && (actual.X != screenX || actual.Y != screenY))
         {
             Win32.SetCursorPos(screenX, screenY);
         }
     }
 
-    private static void SendMouseFlags(uint flags)
+    private void SendMouseFlags(uint flags, bool isCleanupRelease = false)
     {
         var inputs = new[]
         {
@@ -524,10 +767,29 @@ public sealed class InputEngine : IDisposable
                 U = new Win32.InputUnion { mi = new Win32.MOUSEINPUT { dwFlags = flags } }
             }
         };
-        Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
+
+        uint? downMapsToUp = flags switch
+        {
+            Win32.MOUSEEVENTF_LEFTDOWN => Win32.MOUSEEVENTF_LEFTUP,
+            Win32.MOUSEEVENTF_RIGHTDOWN => Win32.MOUSEEVENTF_RIGHTUP,
+            Win32.MOUSEEVENTF_MIDDLEDOWN => Win32.MOUSEEVENTF_MIDDLEUP,
+            _ => null
+        };
+
+        if (!downMapsToUp.HasValue)
+        {
+            lock (_heldLock) _hostHeldMouseUpFlags.Remove(flags);
+        }
+
+        DispatchInputs(inputs, $"MouseFlag(0x{flags:X})", isCleanupRelease);
+
+        if (downMapsToUp.HasValue)
+        {
+            lock (_heldLock) _hostHeldMouseUpFlags.Add(downMapsToUp.Value);
+        }
     }
 
-    private static void SendWheel(uint wheelFlag, int delta)
+    private void SendWheel(uint wheelFlag, int delta)
     {
         var inputs = new[]
         {
@@ -544,10 +806,10 @@ public sealed class InputEngine : IDisposable
                 }
             }
         };
-        Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
+        DispatchInputs(inputs, "MouseWheel");
     }
 
-    private static void SendKey(ushort vk, bool keyUp)
+    private void SendKey(ushort vk, bool keyUp, bool isCleanupRelease = false)
     {
         uint flags = keyUp ? Win32.KEYEVENTF_KEYUP : 0;
         if (ExtendedKeys.Contains(vk))
@@ -564,10 +826,21 @@ public sealed class InputEngine : IDisposable
                 }
             }
         };
-        Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
+
+        if (keyUp)
+        {
+            lock (_heldLock) _hostHeldKeys.Remove(vk);
+        }
+
+        DispatchInputs(inputs, keyUp ? $"KeyUp(0x{vk:X2})" : $"KeyDown(0x{vk:X2})", isCleanupRelease);
+
+        if (!keyUp)
+        {
+            lock (_heldLock) _hostHeldKeys.Add(vk);
+        }
     }
 
-    private static void SendUnicodeBurst(List<char> chars)
+    private void SendUnicodeBurst(List<char> chars)
     {
         var inputs = new Win32.INPUT[chars.Count * 2];
         for (int i = 0; i < chars.Count; i++)
@@ -584,7 +857,7 @@ public sealed class InputEngine : IDisposable
                 U = new Win32.InputUnion { ki = new Win32.KEYBDINPUT { wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP } }
             };
         }
-        Win32.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32.INPUT>());
+        DispatchInputs(inputs, $"UnicodeBurst({chars.Count} chars)");
     }
 
     private static List<ushort> ResolveModifiers(IReadOnlyList<string>? modifiers)
@@ -597,6 +870,33 @@ public sealed class InputEngine : IDisposable
                 list.Add(vk);
         }
         return list;
+    }
+
+    public static bool TryValidateChord(string? chord, out string? invalidPart)
+    {
+        invalidPart = null;
+        if (string.IsNullOrWhiteSpace(chord))
+        {
+            invalidPart = "(empty)";
+            return false;
+        }
+
+        var parts = chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+        {
+            invalidPart = "(empty)";
+            return false;
+        }
+
+        foreach (var part in parts)
+        {
+            if (!TryResolveVirtualKey(part, out _))
+            {
+                invalidPart = part;
+                return false;
+            }
+        }
+        return true;
     }
 
     private static bool TryResolveVirtualKey(string name, out ushort vk)

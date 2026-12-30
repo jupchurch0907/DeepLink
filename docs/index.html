@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
   <title>DeepLink — Native Windows Computer-Use Plugin for Google Antigravity</title>
-  <meta name="description" content="Independent open-source .NET 9 WPF + MCP desktop plugin giving Google Antigravity multi-monitor vision, native Windows UI Automation, glowing cursor overlay, Observer Mode, and an instant ESC kill-switch.">
+  <meta name="description" content="Independent open-source .NET 9 WPF + MCP desktop plugin giving Google Antigravity ~3–6ms GPU DXGI multi-monitor vision, verified local UIA3 + Windows OCR batching, glowing cursor overlay, 0ms mouse &amp; keyboard takeover, and an instant ESC kill-switch.">
   <link rel="canonical" href="https://deeplink.cortexinnovations.co/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://deeplink.cortexinnovations.co/">
   <meta property="og:title" content="DeepLink — Native Windows Computer-Use Plugin for Google Antigravity">
-  <meta property="og:description" content="Independent open-source .NET 9 WPF + MCP desktop plugin giving Google Antigravity multi-monitor vision, native Windows UI Automation, glowing cursor overlay, Observer Mode, and an instant ESC kill-switch.">
+  <meta property="og:description" content="Independent open-source .NET 9 WPF + MCP desktop plugin giving Google Antigravity ~3–6ms GPU DXGI multi-monitor vision, verified local UIA3 + Windows OCR batching, glowing cursor overlay, 0ms mouse &amp; keyboard takeover, and an instant ESC kill-switch.">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="DeepLink — Native Windows Computer-Use Plugin for Google Antigravity">
-  <meta name="twitter:description" content="Native Windows computer-use plugin for Google Antigravity (.NET 9 WPF + MCP) with multi-monitor vision, UI Automation, glowing cursor overlay, Observer Mode, and an instant ESC kill-switch.">
+  <meta name="twitter:description" content="Native Windows computer-use plugin for Google Antigravity (.NET 9 WPF + MCP) with ~3–6ms GPU DXGI vision, verified local UIA3 + OCR batching, glowing cursor overlay, and 0ms physical takeover.">
   <link rel="icon" type="image/svg+xml" href="./logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -35,7 +35,7 @@
       <a href="#top" class="brand" aria-label="DeepLink home">
         <img src="./logo.svg" alt="" width="34" height="34" fetchpriority="high">
         <span class="brand-name">DeepLink</span>
-        <span class="version-pill">v1.6.0</span>
+        <span class="version-pill">v1.7.0</span>
       </a>
 
       <nav class="primary-nav" aria-label="Primary">
@@ -93,8 +93,9 @@
 
           <p class="hero-lead">
             DeepLink is a native <strong>.NET 9 WPF</strong> desktop host and local
-            <strong>MCP server</strong> that lets Google Antigravity see all your monitors,
-            drive native Windows apps and live browser tabs, and pause cleanly whenever you take the wheel.
+            <strong>MCP server</strong> delivering native desktop-agent speed without screenshot-per-click lag&mdash;combining
+            <strong>~3&ndash;6 ms</strong> GPU DXGI vision, verified local UIA3 + Windows OCR batching, and instant
+            <strong>0 ms</strong> physical mouse &amp; keyboard takeover.
           </p>
 
           <div class="hero-cta">
@@ -132,7 +133,7 @@
 
                 <div class="hud-pill" id="monitor-hud">
                   <span class="hud-indicator" aria-hidden="true"></span>
-                  <span id="hud-text">DeepLink Active &bull; Monitor 2 &bull; Press ESC to stop</span>
+                  <span id="hud-text">DeepLink Active &bull; Step 2 of 3 &bull; Press ESC to stop</span>
                 </div>
 
                 <div class="mock-desktop" aria-hidden="true">
@@ -176,7 +177,7 @@
                       </defs>
                       <path d="M5 3 L25 14 L15 17 L11 27 Z" fill="url(#cursorGrad)" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
                     </svg>
-                    <span class="cursor-pill" id="cursor-pill">Clicking [14]</span>
+                    <span class="cursor-pill" id="cursor-pill">Verifying 2 of 3</span>
                   </div>
                 </div>
 
@@ -256,9 +257,9 @@
                 <path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"></path>
               </svg>
             </div>
-            <h3>Fast Executor Architecture</h3>
+            <h3>Direct Batches &amp; Fast Executor</h3>
             <p>
-              Bundles the <code>deeplink-operator</code> subagent on a fast model so your main chat stays focused on planning while multi-step clicks, typing, and UI scans fly.
+              Executes short deterministic flows directly in one verified batch with compact <code>changes_only</code> diffs, or delegates exploratory visual workflows to the bundled <code>deeplink-operator</code> subagent.
             </p>
           </li>
 
@@ -268,9 +269,9 @@
                 <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"></path>
               </svg>
             </div>
-            <h3>UIA3, Native OCR &amp; Auto-Grid</h3>
+            <h3>UIA3, ROI-First OCR &amp; Auto-Grid</h3>
             <p>
-              Runs native COM UI Automation 3 and offline native-resolution Windows OCR in parallel alongside an automatic dual-contrast 100px/50px ruler grid for browsers, hybrid apps, VMs, and remote viewers.
+              Combines single-IPC COM UIA3 event subscriptions with ROI-first native-resolution Windows OCR and a dual-contrast 100px/50px ruler grid across native apps, browsers, VMs, and remote viewers.
             </p>
           </li>
 
@@ -280,9 +281,9 @@
                 <path d="M4 4l7.07 17 2.51-7.39L21 11.07z"></path>
               </svg>
             </div>
-            <h3>Hyper Speed &amp; Semantic Batching</h3>
+            <h3>Verified Semantic Batching</h3>
             <p>
-              Pick Balanced, Turbo, or Hyper speed profiles with a high-DPI glowing pointer while chaining multi-step UIA3, OCR, and <code>near_text</code> flows in a single <code>desktop_run_actions</code> call.
+              Resolves multi-step flows locally at ~50&ndash;150 ms/step in <code>desktop_run_actions</code> with <code>ensure_checked</code>, <code>expect</code> postconditions, strict <code>near_text</code> anchors, and pre-mouse-down target rechecks.
             </p>
           </li>
 
@@ -293,9 +294,9 @@
                 <path d="M12 8v4l2.5 2.5"></path>
               </svg>
             </div>
-            <h3>DXGI Capture &amp; Smart Settle</h3>
+            <h3>~3&ndash;6 ms GPU DXGI &amp; Zero-Readback Settle</h3>
             <p>
-              Uses GPU DXGI Desktop Duplication and hardware dirty-rect settling so pages and smooth-scroll animations finish painting before captures snap, with automatic GDI fallback.
+              Retains dirty-rect frames on GPU textures with deferred CPU readback so pages and animations settle cleanly without redundant memory copies, backed by automatic GDI fallback.
             </p>
           </li>
 
@@ -329,21 +330,21 @@
               <span class="arch-badge">1</span>
               <div>
                 <h3>Google Antigravity</h3>
-                <p>Your main chat orchestrates tasks and delegates rapid visual execution to the bundled <code>deeplink-operator</code> subagent.</p>
+                <p>Executes short unambiguous tasks directly in one verified batch or delegates exploratory visual workflows to the bundled <code>deeplink-operator</code> subagent.</p>
               </div>
             </li>
             <li class="arch-step">
               <span class="arch-badge">2</span>
               <div>
                 <h3><code>GeminiDesktop.exe --mcp</code></h3>
-                <p>Exposes 18 local MCP tools (7 core tools eager-loaded) and forwards requests over a per-user Windows Named Pipe with <code>CurrentUserOnly</code> isolation.</p>
+                <p>Exposes 18 local MCP tools (7 core tools eager-loaded) over a non-replay <code>CurrentUserOnly</code> Named Pipe with live cancellation and request deduplication.</p>
               </div>
             </li>
             <li class="arch-step">
               <span class="arch-badge">3</span>
               <div>
                 <h3><code>GeminiDesktop.exe --tray</code></h3>
-                <p>Runs the capture-excluded WPF monitor frame, native glowing cursor, DXGI + UIA3 + Windows OCR engines, Control Panel, mouse takeover monitor, and global ESC hook.</p>
+                <p>Runs the capture-excluded WPF monitor frame, adaptive glowing cursor, DXGI + UIA3 + Windows OCR engines, secret-redacted HUD progress, mouse/keyboard takeover, and global ESC hook.</p>
               </div>
             </li>
           </ol>
@@ -360,15 +361,15 @@
             <li class="safety-item">
               <span class="safety-dot swatch-esc" aria-hidden="true"></span>
               <div>
-                <h3>Instant <code>ESC</code> Kill-Switch &amp; Physical Mouse Takeover</h3>
-                <p>Press physical <code>ESC</code> to halt immediately and restore your cursor, or simply move or click your physical mouse to yield straight into warm-amber <em>Your Turn</em> pause mode.</p>
+                <h3>Instant <code>ESC</code> Kill-Switch &amp; 0 ms Mouse / Keyboard Takeover</h3>
+                <p>Press physical <code>ESC</code> to halt immediately, or simply click/move your physical mouse or type on your keyboard to yield straight into latched warm-amber <em>Your Turn</em> pause mode until you resume.</p>
               </div>
             </li>
             <li class="safety-item">
               <span class="safety-dot swatch-paused" aria-hidden="true"></span>
               <div>
-                <h3>Human-in-the-Loop Hand-Off</h3>
-                <p>Shifts the border to warm amber (<em>Your Turn</em>) and returns your standard cursor whenever logins, MFA prompts, or approvals appear.</p>
+                <h3>Protected Credential Hand-Off &amp; HUD Redaction</h3>
+                <p>Suspends background screen/UI observation during warm-amber <em>Your Turn</em> hand-offs for logins and MFA, and keeps raw typed text and clipboard contents out of overlays and logs.</p>
               </div>
             </li>
             <li class="safety-item">
@@ -567,7 +568,7 @@ cd DeepLink
           </ol>
         </div>
 
-        <div class="disclosures">
+        <section class="disclosures" aria-label="Installation notes and uninstallation">
           <details name="install-notes">
             <summary>Windows SmartScreen &amp; Unsigned Binary Notice</summary>
             <div class="disclosure-body">
@@ -600,7 +601,7 @@ cd DeepLink
               </figure>
             </div>
           </details>
-        </div>
+        </section>
       </div>
     </section>
   </main>
